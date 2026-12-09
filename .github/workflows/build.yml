@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       force:
-        description: "Rebuild even if this release was already built."
+        description: "Rebuild every platform even if this release was already built."
         required: false
         type: boolean
         default: false
@@ -36,6 +36,14 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       build: ${{ steps.resolve.outputs.build }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      macos: ${{ steps.resolve.outputs.macos }}
+      xmake: ${{ steps.upstream.outputs.xmake }}
+      xcode: ${{ steps.upstream.outputs.xcode }}
+      mac_sdk: ${{ steps.upstream.outputs.mac_sdk }}
+      mac_minver: ${{ steps.upstream.outputs.mac_minver }}
+      mac_arm64_runner: ${{ steps.upstream.outputs.mac_arm64_runner }}
+      mac_x64_runner: ${{ steps.upstream.outputs.mac_x64_runner }}
     steps:
       - name: Keep the schedule alive
         # GitHub pauses scheduled workflows after 60 days without repository
@@ -62,20 +70,62 @@ jobs:
             exit 1
           fi
 
-          build=true
-          if [[ "${FORCE:-false}" != "true" ]] &&
-             gh release view "${tag}-5k" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            build=false
+          # A platform is rebuilt only while its installer is missing from
+          # this repository's release for that upstream version.
+          assets=""
+          if [[ "${FORCE:-false}" != "true" ]]; then
+            assets=$(gh release view "${tag}-5k" -R "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' 2>/dev/null || true)
           fi
+          need() { if grep -qxF -- "$1" <<<"$assets"; then echo false; else echo true; fi; }
+          windows=$(need "crossdesk-win-x64-${tag}-5k.exe")
+          mac_arm64=$(need "crossdesk-macos-arm64-${tag}-5k.pkg")
+          mac_x64=$(need "crossdesk-macos-x64-${tag}-5k.pkg")
+          macos=false
+          if [[ "$mac_arm64" == true || "$mac_x64" == true ]]; then macos=true; fi
+          build=false
+          if [[ "$windows" == true || "$macos" == true ]]; then build=true; fi
 
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "Upstream release: $tag, build needed: $build" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "tag=$tag"
+            echo "build=$build"
+            echo "windows=$windows"
+            echo "macos=$macos"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $tag — build windows: $windows, macos: $macos" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  build:
+      - name: Read upstream CI settings
+        id: upstream
+        # Follow the tool versions and runners upstream pins in its own
+        # workflow, so a bump there does not need a change here.
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          yml=$(gh api "repos/$UPSTREAM_REPO/contents/.github/workflows/build.yml?ref=$TAG" \
+            -H "Accept: application/vnd.github.raw" || true)
+          mac=$(awk '/^  build-macos:/{f=1;next} f&&/^  [A-Za-z0-9_-]+:/{exit} f' <<<"$yml")
+          # pick <perl-regex> <text> <validation-regex> <fallback>
+          pick() {
+            local v
+            v=$(grep -oP -- "$1" <<<"$2" | head -n1 || true)
+            if [[ "$v" =~ $3 ]]; then echo "$v"; else echo "$4"; fi
+          }
+          ver='^[0-9]+(\.[0-9]+)+$'
+          runner='^macos-[0-9A-Za-z.-]+$'
+          {
+            echo "xmake=$(pick '(?<=XMAKE_MIN_VERSION: ")[0-9.]+' "$yml" "$ver" 3.1.1)"
+            echo "xcode=$(pick '(?<=/Applications/Xcode_)[0-9.]+(?=\.app)' "$mac" "$ver" 26.6)"
+            echo "mac_sdk=$(pick '(?<=EXPECTED_MACOS_SDK: ")[0-9.]+' "$mac" "$ver" 26.5)"
+            echo "mac_minver=$(pick '(?<=MACOSX_DEPLOYMENT_TARGET: ")[0-9.]+' "$mac" "$ver" 14.0)"
+            echo "mac_arm64_runner=$(pick '(?<=runner: )\S+' "$(grep -A4 -E '^\s*- arch: arm64' <<<"$mac" || true)" "$runner" macos-26)"
+            echo "mac_x64_runner=$(pick '(?<=runner: )\S+' "$(grep -A4 -E '^\s*- arch: x64' <<<"$mac" || true)" "$runner" macos-26-intel)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build-windows:
     name: Build Windows x64 (5K)
     needs: check
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.windows == 'true'
     runs-on: windows-2022
     timeout-minutes: 180
     env:
@@ -109,16 +159,10 @@ jobs:
       - name: Apply 5K patch
         run: |
           ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
-          git -C deps/submodules/minirtc --no-pager diff --stat
-          git -C deps/submodules/minirtc --no-pager diff | Out-File -Encoding utf8 "$env:RUNNER_TEMP\5k.diff"
-          Get-Content "$env:RUNNER_TEMP\5k.diff"
-          "UPSTREAM_SHA=$(git rev-parse HEAD)" >> $env:GITHUB_ENV
-          "MINIRTC_SHA=$(git -C deps/submodules/minirtc rev-parse HEAD)" >> $env:GITHUB_ENV
+          git -C deps/submodules/minirtc --no-pager diff
 
       - name: Read upstream CI settings
         id: up
-        # Follow the tool versions upstream pins in its own workflow, so a
-        # version bump there does not need a change here.
         run: |
           $yml = Get-Content -LiteralPath .github/workflows/build.yml -Raw
           function Pick($pattern, $fallback, $name) {
@@ -182,12 +226,9 @@ jobs:
         run: |
           $found = @(Get-ChildItem -LiteralPath apps/desktop/scripts/windows -Filter "crossdesk-win-x64-*.exe")
           if ($found.Count -ne 1) { throw "Expected one installer, found $($found.Count)" }
-          $name = "crossdesk-win-x64-$env:VERSION_NUM-5k.exe"
-          $out = Join-Path $env:RUNNER_TEMP $name
+          $out = Join-Path $env:RUNNER_TEMP "crossdesk-win-x64-$env:VERSION_NUM-5k.exe"
           Copy-Item -LiteralPath $found[0].FullName -Destination $out -Force
           "path=$out" >> $env:GITHUB_OUTPUT
-          "name=$name" >> $env:GITHUB_OUTPUT
-          "sha256=$((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -196,35 +237,177 @@ jobs:
           path: ${{ steps.pkg.outputs.path }}
           if-no-files-found: error
 
-      - name: Publish release
-        env:
-          ASSET: ${{ steps.pkg.outputs.path }}
-          ASSET_NAME: ${{ steps.pkg.outputs.name }}
-          ASSET_SHA256: ${{ steps.pkg.outputs.sha256 }}
+  build-macos:
+    name: Build macOS ${{ matrix.arch }} (5K)
+    needs: check
+    if: needs.check.outputs.macos == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            binary_arch: arm64
+            runner: ${{ needs.check.outputs.mac_arm64_runner }}
+          - arch: x64
+            binary_arch: x86_64
+            runner: ${{ needs.check.outputs.mac_x64_runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      VERSION_NUM: ${{ needs.check.outputs.tag }}
+      XCODE_VERSION: ${{ needs.check.outputs.xcode }}
+      EXPECTED_MACOS_SDK: ${{ needs.check.outputs.mac_sdk }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ needs.check.outputs.mac_minver }}
+    steps:
+      - name: Select Xcode
         run: |
-          $tag = "$env:UPSTREAM_TAG-5k"
-          $fence = '```'
-          $notes = @(
-            "CrossDesk $env:UPSTREAM_TAG with the encode ceiling raised from 3840x2160 to 5120x2880.",
-            "",
-            "- Upstream: https://github.com/$env:UPSTREAM_REPO/tree/$env:UPSTREAM_SHA",
-            "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$env:MINIRTC_SHA",
-            "- Installer: $env:ASSET_NAME",
-            "- SHA-256: $env:ASSET_SHA256",
-            "",
-            "Unsigned, unofficial build. Changes applied to MiniRTC:",
-            "",
-            "${fence}diff"
-          ) + (Get-Content "$env:RUNNER_TEMP\5k.diff") + @($fence)
-          $notesFile = Join-Path $env:RUNNER_TEMP "notes.md"
-          $notes | Out-File -Encoding utf8 $notesFile
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          if [[ "${SDK_VERSION}" != "${EXPECTED_MACOS_SDK}" ]]; then
+            echo "Unexpected macOS SDK: expected ${EXPECTED_MACOS_SDK}, got ${SDK_VERSION}" >&2
+            exit 1
+          fi
 
-          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $env:ASSET -R $env:GITHUB_REPOSITORY --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag -R $env:GITHUB_REPOSITORY --notes-file $notesFile
-          } else {
-            gh release create $tag $env:ASSET -R $env:GITHUB_REPOSITORY --title "CrossDesk $env:UPSTREAM_TAG (5K)" --notes-file $notesFile --latest
-          }
-          exit $LASTEXITCODE
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.xmake/packages
+          key: "${{ runner.os }}-xmake-deps-${{ matrix.arch }}-xcode${{ needs.check.outputs.xcode }}-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-${{ matrix.arch }}-xcode${{ needs.check.outputs.xcode }}-
+
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout 5K patch
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Apply 5K patch
+        shell: pwsh
+        run: |
+          ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
+          git -C deps/submodules/minirtc --no-pager diff
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ needs.check.outputs.xmake }}
+
+      - name: Update xmake repositories
+        run: xmake repo -u
+
+      - name: Build CrossDesk
+        run: |
+          xmake f --target_minver=${MACOSX_DEPLOYMENT_TARGET} --CROSSDESK_VERSION=${VERSION_NUM} --USE_CUDA=false -vyD
+          xmake b -vy crossdesk
+
+      - name: Package CrossDesk app
+        timeout-minutes: 10
+        run: |
+          chmod +x ./apps/desktop/scripts/macos/pkg_${{ matrix.arch }}.sh
+          ./apps/desktop/scripts/macos/pkg_${{ matrix.arch }}.sh ${VERSION_NUM}
+
+      - name: Verify packaged app
+        run: |
+          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
+          VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdesk-macos-pkg.XXXXXX")"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+
+          pkgutil --expand-full "${PACKAGE_FILE}" "${VERIFY_DIR}/expanded"
+          APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDesk.app' -print -quit)"
+          if [[ -z "${APP_PATH}" ]]; then
+            echo "CrossDesk.app is missing from ${PACKAGE_FILE}" >&2
+            exit 1
+          fi
+
+          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "${{ matrix.binary_arch }}" "${EXPECTED_MACOS_SDK}"
+
+      - name: Collect installer
+        id: pkg
+        run: |
+          out="${RUNNER_TEMP}/crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}-5k.pkg"
+          cp "crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg" "${out}"
+          echo "path=${out}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}-5k
+          path: ${{ steps.pkg.outputs.path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [check, build-windows, build-macos]
+    # Publish whatever was built: one platform failing must not hold back the
+    # others. The failed platform is retried on the next run.
+    if: always() && needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: true
+          path: upstream
+          persist-credentials: false
+
+      - name: Checkout 5K patch
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.exe dist/*.pkg)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::No build produced an installer"
+            exit 1
+          fi
+          ls -l "${files[@]}"
+
+          # Re-apply the patch here only to quote the exact diff in the notes.
+          pwsh ./_5k/patch-5k.ps1 -MiniRtcDir upstream/deps/submodules/minirtc
+          {
+            echo "CrossDesk ${UPSTREAM_TAG} with the encode ceiling raised from 3840x2160 to 5120x2880."
+            echo
+            echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/$(git -C upstream rev-parse HEAD)"
+            echo "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$(git -C upstream/deps/submodules/minirtc rev-parse HEAD)"
+            echo
+            echo "Unsigned, unofficial builds. Changes applied to MiniRTC:"
+            echo
+            echo '```diff'
+            git -C upstream/deps/submodules/minirtc --no-pager diff
+            echo '```'
+          } > notes.md
+
+          tag="${UPSTREAM_TAG}-5k"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" \
+              --title "CrossDesk ${UPSTREAM_TAG} (5K)" --notes-file notes.md --latest
+          fi
