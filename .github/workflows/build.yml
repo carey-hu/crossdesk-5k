@@ -1,0 +1,230 @@
+name: Build CrossDesk 5K
+
+on:
+  schedule:
+    # Twice a day (UTC). Builds only when upstream has a release not built yet.
+    - cron: "23 1,13 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream release tag, e.g. v1.7.9-1-20261209. Leave blank for the latest release."
+        required: false
+        type: string
+      force:
+        description: "Rebuild even if this release was already built."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: build-5k
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: kunkundi/crossdesk
+  GH_TOKEN: ${{ github.token }}
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Keep the schedule alive
+        # GitHub pauses scheduled workflows after 60 days without repository
+        # activity. Re-enabling the workflow resets that timer.
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - name: Resolve upstream release
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api "repos/$UPSTREAM_REPO/releases?per_page=30" --jq '
+              [.[] | select(.draft | not) | select(.prerelease | not)
+                   | select(.tag_name | test("^v[0-9]+\\.[0-9]+"))]
+              | sort_by(.published_at) | last | .tag_name')
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[0-9]+){0,2}$ ]]; then
+            echo "::error::Unexpected upstream tag: '$tag'"
+            exit 1
+          fi
+
+          build=true
+          if [[ "${FORCE:-false}" != "true" ]] &&
+             gh release view "${tag}-5k" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $tag, build needed: $build" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build Windows x64 (5K)
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      VERSION_NUM: ${{ needs.check.outputs.tag }}
+      AMD_AMF_SDK_DIR: ${{ github.workspace }}/build/amf-sdk
+      XMAKE_GLOBALDIR: D:\xmake_global
+    steps:
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: "${{ runner.os }}-xmake-deps-x64-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-x64-
+
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_TAG }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout 5K patch
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Apply 5K patch
+        run: |
+          ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
+          git -C deps/submodules/minirtc --no-pager diff --stat
+          git -C deps/submodules/minirtc --no-pager diff | Out-File -Encoding utf8 "$env:RUNNER_TEMP\5k.diff"
+          Get-Content "$env:RUNNER_TEMP\5k.diff"
+          "UPSTREAM_SHA=$(git rev-parse HEAD)" >> $env:GITHUB_ENV
+          "MINIRTC_SHA=$(git -C deps/submodules/minirtc rev-parse HEAD)" >> $env:GITHUB_ENV
+
+      - name: Read upstream CI settings
+        id: up
+        # Follow the tool versions upstream pins in its own workflow, so a
+        # version bump there does not need a change here.
+        run: |
+          $yml = Get-Content -LiteralPath .github/workflows/build.yml -Raw
+          function Pick($pattern, $fallback, $name) {
+            $m = [regex]::Match($yml, $pattern)
+            if ($m.Success) { $value = $m.Groups[1].Value }
+            else { $value = $fallback; Write-Warning "$name not found upstream, using $fallback" }
+            "$name=$value" >> $env:GITHUB_OUTPUT
+            Write-Host "$name = $value"
+          }
+          Pick 'XMAKE_MIN_VERSION:\s*"?([0-9.]+)"?' '3.1.1' 'xmake'
+          Pick 'repository:\s*GPUOpen-LibrariesAndSDKs/AMF\s*\r?\n\s*ref:\s*([0-9a-f]{40})' 'ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a' 'amf_ref'
+          Pick '"cuda ([0-9.]+)"' '12.6.3' 'cuda'
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ steps.up.outputs.xmake }}
+
+      - name: Checkout AMD AMF SDK headers
+        uses: actions/checkout@v5
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ${{ steps.up.outputs.amf_ref }}
+          path: build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+
+      - name: Prepare CUDA dependencies
+        working-directory: ${{ runner.temp }}
+        env:
+          CUDA_VERSION: ${{ steps.up.outputs.cuda }}
+        run: |
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          xmake g --theme=plain
+          xmake require -vy '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = xmake require --info '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers in $cudaPath" }
+          echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Write-Host "Resolved CUDA_PATH = $cudaPath"
+          Pop-Location
+
+      - name: Build and package Windows installer
+        run: |
+          xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$env:VERSION_NUM --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+
+      - name: Collect installer
+        id: pkg
+        run: |
+          $found = @(Get-ChildItem -LiteralPath apps/desktop/scripts/windows -Filter "crossdesk-win-x64-*.exe")
+          if ($found.Count -ne 1) { throw "Expected one installer, found $($found.Count)" }
+          $name = "crossdesk-win-x64-$env:VERSION_NUM-5k.exe"
+          $out = Join-Path $env:RUNNER_TEMP $name
+          Copy-Item -LiteralPath $found[0].FullName -Destination $out -Force
+          "path=$out" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "sha256=$((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-win-x64-${{ env.VERSION_NUM }}-5k
+          path: ${{ steps.pkg.outputs.path }}
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          ASSET: ${{ steps.pkg.outputs.path }}
+          ASSET_NAME: ${{ steps.pkg.outputs.name }}
+          ASSET_SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          $tag = "$env:UPSTREAM_TAG-5k"
+          $fence = '```'
+          $notes = @(
+            "CrossDesk $env:UPSTREAM_TAG with the encode ceiling raised from 3840x2160 to 5120x2880.",
+            "",
+            "- Upstream: https://github.com/$env:UPSTREAM_REPO/tree/$env:UPSTREAM_SHA",
+            "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$env:MINIRTC_SHA",
+            "- Installer: $env:ASSET_NAME",
+            "- SHA-256: $env:ASSET_SHA256",
+            "",
+            "Unsigned, unofficial build. Changes applied to MiniRTC:",
+            "",
+            "${fence}diff"
+          ) + (Get-Content "$env:RUNNER_TEMP\5k.diff") + @($fence)
+          $notesFile = Join-Path $env:RUNNER_TEMP "notes.md"
+          $notes | Out-File -Encoding utf8 $notesFile
+
+          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:ASSET -R $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag -R $env:GITHUB_REPOSITORY --notes-file $notesFile
+          } else {
+            gh release create $tag $env:ASSET -R $env:GITHUB_REPOSITORY --title "CrossDesk $env:UPSTREAM_TAG (5K)" --notes-file $notesFile --latest
+          }
+          exit $LASTEXITCODE
