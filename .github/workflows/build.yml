@@ -52,7 +52,6 @@ jobs:
       mac_sdk: ${{ steps.upstream.outputs.mac_sdk }}
       mac_minver: ${{ steps.upstream.outputs.mac_minver }}
       mac_arm64_runner: ${{ steps.upstream.outputs.mac_arm64_runner }}
-      mac_x64_runner: ${{ steps.upstream.outputs.mac_x64_runner }}
     steps:
       - name: Keep the schedule alive
         # GitHub pauses scheduled workflows after 60 days without repository
@@ -89,16 +88,14 @@ jobs:
           fi
           need() { if grep -qxF -- "$1" <<<"$assets"; then echo false; else echo true; fi; }
           windows=$(need "crossdesk-win-x64-${tag}-5k.exe")
-          mac_arm64=$(need "crossdesk-macos-arm64-${tag}-5k.pkg")
-          mac_x64=$(need "crossdesk-macos-x64-${tag}-5k.pkg")
+          # macOS is built for Apple silicon only.
+          macos=$(need "crossdesk-macos-arm64-${tag}-5k.pkg")
           # A manual run can be limited to one platform, e.g. to rebuild only
-          # the macOS installers with `force`.
+          # the macOS installer with `force`.
           case "${ONLY:-all}" in
-            windows) mac_arm64=false; mac_x64=false ;;
+            windows) macos=false ;;
             macos) windows=false ;;
           esac
-          macos=false
-          if [[ "$mac_arm64" == true || "$mac_x64" == true ]]; then macos=true; fi
           build=false
           if [[ "$windows" == true || "$macos" == true ]]; then build=true; fi
 
@@ -135,7 +132,6 @@ jobs:
             echo "mac_sdk=$(pick '(?<=EXPECTED_MACOS_SDK: ")[0-9.]+' "$mac" "$ver" 26.5)"
             echo "mac_minver=$(pick '(?<=MACOSX_DEPLOYMENT_TARGET: ")[0-9.]+' "$mac" "$ver" 14.0)"
             echo "mac_arm64_runner=$(pick '(?<=runner: )\S+' "$(grep -A4 -E '^\s*- arch: arm64' <<<"$mac" || true)" "$runner" macos-26)"
-            echo "mac_x64_runner=$(pick '(?<=runner: )\S+' "$(grep -A4 -E '^\s*- arch: x64' <<<"$mac" || true)" "$runner" macos-26-intel)"
           } | tee -a "$GITHUB_OUTPUT"
 
   build-windows:
@@ -264,9 +260,6 @@ jobs:
           - arch: arm64
             binary_arch: arm64
             runner: ${{ needs.check.outputs.mac_arm64_runner }}
-          - arch: x64
-            binary_arch: x86_64
-            runner: ${{ needs.check.outputs.mac_x64_runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:

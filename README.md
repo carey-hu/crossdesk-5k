@@ -2,13 +2,14 @@
 
 [CrossDesk](https://github.com/kunkundi/crossdesk) 的非官方自动构建：把被控端的视频编码上限从 3840×2160 提高到 5120×2880，其余与上游发布版一致。
 
-构建三个安装包：
+构建两个安装包：
 
 | 平台 | 文件 |
 | --- | --- |
 | Windows x64（带 NVENC / AMF 硬件编码） | `crossdesk-win-x64-<版本>-5k.exe` |
 | macOS Apple 芯片 | `crossdesk-macos-arm64-<版本>-5k.pkg` |
-| macOS Intel | `crossdesk-macos-x64-<版本>-5k.pkg` |
+
+macOS 只构建 Apple 芯片版，不构建 Intel 版。
 
 ## 工作方式
 
