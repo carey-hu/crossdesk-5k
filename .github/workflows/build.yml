@@ -24,10 +24,23 @@ on:
           - all
           - windows
           - macos
+      dry_run:
+        description: "Build every selected platform and keep the installers as run artifacts only: no release, no update channel."
+        required: false
+        type: boolean
+        default: false
+      publish_site:
+        description: "Publish the update channel for this release again, even if nothing had to be built."
+        required: false
+        type: boolean
+        default: false
 
+# Read-only by default. The build jobs run upstream's build scripts, its
+# composite action and third-party packages, so their token must not be able
+# to change this repository or its releases. Jobs that need more ask for it
+# themselves.
 permissions:
-  actions: write
-  contents: write
+  contents: read
 
 concurrency:
   group: build-5k
@@ -37,16 +50,29 @@ env:
   UPSTREAM_REPO: kunkundi/crossdesk
   GH_TOKEN: ${{ github.token }}
   GITHUB_TOKEN: ${{ github.token }}
+  # The app's own update channel (see the README). With both repository
+  # variables set, the builds look for updates on UPDATE_HOST and accept only
+  # installers signed for this public key; with neither, they keep upstream's
+  # channel. xmake reads the key from the environment, as in upstream's CI.
+  UPDATE_HOST: ${{ vars.CROSSDESK_5K_UPDATE_HOST }}
+  CROSSDESK_UPDATE_PUBLIC_KEY: ${{ vars.CROSSDESK_UPDATE_PUBLIC_KEY }}
 
 jobs:
   check:
     name: Check upstream release
     runs-on: ubuntu-latest
+    permissions:
+      # `actions: write` is only for "Keep the schedule alive" below. That step
+      # may fail without failing the job, so losing this permission would go
+      # unnoticed until GitHub pauses the schedule.
+      actions: write
+      contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       build: ${{ steps.resolve.outputs.build }}
       windows: ${{ steps.resolve.outputs.windows }}
       macos: ${{ steps.resolve.outputs.macos }}
+      channel: ${{ steps.channel.outputs.channel }}
       xmake: ${{ steps.upstream.outputs.xmake }}
       xcode: ${{ steps.upstream.outputs.xcode }}
       mac_sdk: ${{ steps.upstream.outputs.mac_sdk }}
@@ -59,11 +85,32 @@ jobs:
         continue-on-error: true
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
 
+      - name: Check update channel settings
+        id: channel
+        run: |
+          set -euo pipefail
+          host="${UPDATE_HOST:-}"
+          key="${CROSSDESK_UPDATE_PUBLIC_KEY:-}"
+          if [[ -z "$host" && -z "$key" ]]; then
+            channel=false
+          elif [[ "$host" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ &&
+                  "$key" =~ ^[0-9a-f]{64}$ ]]; then
+            channel=true
+          else
+            # A build with only one of them would carry a key for a channel it
+            # never asks, or ask a channel whose signatures it cannot check.
+            echo "::error::Set both repository variables CROSSDESK_5K_UPDATE_HOST (a bare host name) and CROSSDESK_UPDATE_PUBLIC_KEY (64 lowercase hex characters), or neither."
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Own update channel: $channel" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve upstream release
         id: resolve
         env:
           INPUT_TAG: ${{ inputs.upstream_tag }}
-          FORCE: ${{ inputs.force }}
+          # A dry run always builds: its point is to compile the patches.
+          FORCE: ${{ inputs.force || inputs.dry_run }}
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
@@ -139,6 +186,8 @@ jobs:
     needs: check
     if: needs.check.outputs.windows == 'true'
     runs-on: windows-2022
+    permissions:
+      contents: read
     timeout-minutes: 180
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -171,7 +220,9 @@ jobs:
       - name: Apply 5K patch
         run: |
           ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
+          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST"
           git -C deps/submodules/minirtc --no-pager diff
+          git --no-pager diff -- apps
 
       - name: Read upstream CI settings
         id: up
@@ -261,6 +312,8 @@ jobs:
             binary_arch: arm64
             runner: ${{ needs.check.outputs.mac_arm64_runner }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     timeout-minutes: 180
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -305,7 +358,9 @@ jobs:
         shell: pwsh
         run: |
           ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
+          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST"
           git -C deps/submodules/minirtc --no-pager diff
+          git --no-pager diff -- apps
 
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake
@@ -384,9 +439,14 @@ jobs:
     name: Publish release
     needs: [check, build-windows, build-macos]
     # Publish whatever was built: one platform failing must not hold back the
-    # others. The failed platform is retried on the next run.
-    if: always() && needs.check.outputs.build == 'true'
+    # others. The failed platform is retried on the next run. A dry run stops
+    # at the run artifacts.
+    if: always() && needs.check.outputs.build == 'true' && inputs.dry_run != true
     runs-on: ubuntu-latest
+    permissions:
+      # The only job that writes: it creates the release and uploads to it.
+      # It checks upstream out to quote the diff, but runs none of its code.
+      contents: write
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
     steps:
@@ -422,8 +482,11 @@ jobs:
           fi
           ls -l "${files[@]}"
 
-          # Re-apply the patch here only to quote the exact diff in the notes.
+          # Re-apply the patches here only to quote the exact diffs in the notes.
           pwsh ./_5k/patch-5k.ps1 -MiniRtcDir upstream/deps/submodules/minirtc
+          app_args=(-SourceDir upstream -ReportPath skipped.txt)
+          if [[ -n "${UPDATE_HOST:-}" ]]; then app_args+=(-UpdateHost "$UPDATE_HOST"); fi
+          pwsh ./_5k/patch-app.ps1 "${app_args[@]}"
           {
             echo "CrossDesk ${UPSTREAM_TAG} with the encode ceiling raised from 3840x2160 to 5120x2880."
             echo
@@ -431,12 +494,26 @@ jobs:
             echo "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$(git -C upstream/deps/submodules/minirtc rev-parse HEAD)"
             echo
             echo "Unofficial builds without an Apple or Microsoft developer signature. The macOS apps are signed with this repository's own self-signed certificate when one is configured (see the README), otherwise ad-hoc."
+            if [[ -n "${UPDATE_HOST:-}" ]]; then
+              echo
+              echo "These builds look for updates on https://${UPDATE_HOST} and install only what is signed with this repository's update key."
+            fi
             echo
             echo "Changes applied to MiniRTC:"
             echo
             echo '```diff'
             git -C upstream/deps/submodules/minirtc --no-pager diff
             echo '```'
+            echo
+            echo "Changes applied to CrossDesk:"
+            echo
+            echo '```diff'
+            git -C upstream --no-pager diff -- apps
+            echo '```'
+            if [[ -s skipped.txt ]]; then
+              echo
+              echo "Not applied to this build, because upstream changed the code they edit: $(paste -sd, skipped.txt)."
+            fi
           } > notes.md
 
           tag="${UPSTREAM_TAG}-5k"
@@ -447,3 +524,112 @@ jobs:
             gh release create "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" \
               --title "CrossDesk ${UPSTREAM_TAG} (5K)" --notes-file notes.md --latest
           fi
+
+  update-site:
+    name: Publish update channel
+    needs: [check, release]
+    # The app's own update channel: a signed version.json and the installers,
+    # served by GitHub Pages under UPDATE_HOST. Runs after a release, or when a
+    # manual run asks for it.
+    if: >-
+      always() && needs.check.result == 'success' &&
+      needs.check.outputs.channel == 'true' && inputs.dry_run != true &&
+      (needs.release.result == 'success' || inputs.publish_site == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Checkout 5K scripts
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Collect installers
+        id: collect
+        run: |
+          set -euo pipefail
+          tag="${UPSTREAM_TAG}"
+          win="crossdesk-win-x64-${tag}-5k.exe"
+          mac="crossdesk-macos-arm64-${tag}-5k.pkg"
+          mkdir -p dl site
+          gh release download "${tag}-5k" -R "$GITHUB_REPOSITORY" -D dl -p "$win" -p "$mac" || true
+          if [[ ! -f "dl/$win" || ! -f "dl/$mac" ]]; then
+            # The app expects every platform at the manifest's version, so the
+            # channel only moves once a release has both installers.
+            echo "::notice::The update channel stays as it is until ${tag}-5k has both installers."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The app asks for upstream's file names.
+          mv "dl/$win" "site/crossdesk-win-x64-${tag}.exe"
+          mv "dl/$mac" "site/crossdesk-macos-arm64-${tag}.pkg"
+
+          # What is published now, so an older release never replaces a newer one.
+          curl -fsSL --max-time 30 "https://${UPDATE_HOST}/version.json" -o current.json || rm -f current.json
+          # The update dialog shows upstream's notes for the release.
+          gh api "repos/${UPSTREAM_REPO}/releases/tags/${tag}" --jq '.body // ""' > notes.md || : > notes.md
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Write the signed manifest
+        id: manifest
+        if: steps.collect.outputs.ready == 'true'
+        env:
+          # The signing key reaches this step only.
+          CROSSDESK_UPDATE_PRIVATE_KEY: ${{ secrets.CROSSDESK_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          code=0
+          node _5k/make-update-manifest.mjs --tag "$UPSTREAM_TAG" --host "$UPDATE_HOST" --site site \
+            --name "CrossDesk ${UPSTREAM_TAG} (5K)" --notes notes.md --current current.json || code=$?
+          if (( code == 3 )); then
+            echo "::notice::A newer release is already on the update channel; it stays as it is."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( code != 0 )); then exit "$code"; fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload site
+        if: steps.manifest.outputs.ready == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        if: steps.manifest.outputs.ready == 'true'
+        uses: actions/deploy-pages@v5
+
+      - name: Check the published channel
+        if: steps.manifest.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          # The app needs every file at https://UPDATE_HOST/<name> with a plain
+          # 200 and its full size; it follows no redirect for installers.
+          ok=true
+          for path in site/*; do
+            name=$(basename "$path")
+            want="200 $(stat -c %s "$path")"
+            got=""
+            for attempt in 1 2 3 4 5 6; do
+              got=$(curl -sS -o /dev/null -I --max-time 30 -w '%{http_code} %header{content-length}' \
+                "https://${UPDATE_HOST}/${name}" || true)
+              if [[ "$got" == "$want" ]]; then break; fi
+              sleep 20
+            done
+            if [[ "$got" == "$want" ]]; then
+              echo "ok: $name"
+            else
+              echo "::error::https://${UPDATE_HOST}/${name} answered '${got}', expected '${want}'."
+              ok=false
+            fi
+          done
+          "$ok"
