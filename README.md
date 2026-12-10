@@ -38,16 +38,42 @@ GitHub Actions 每天检查两次上游的最新发布版。发现还没构建�
 在 Actions 页面运行 **Build CrossDesk 5K**：
 
 - `upstream_tag`：指定上游发布标签，留空为最新版；
-- `force`：该版本已构建过时强制重新构建。
+- `force`：该版本已构建过时强制重新构建；
+- `only`：只构建 `windows` 或 `macos`，默认 `all`。
+
+## macOS 固定签名
+
+macOS 把“屏幕录制”和“辅助功能”权限记在应用的签名上。上游在没有 Developer ID 时打的是 ad-hoc 签名，每次构建都不一样，所以每次升级都要重新授权。
+
+本仓库用一张自签名证书给每一版 macOS 应用签名，应用的签名要求因此固定为：
+
+```
+identifier "cn.crossdesk.app" and certificate leaf = H"3bfe3c18854f990fd771e177a488811cf733c3a6"
+```
+
+同一张证书签出的版本之间升级，权限会保留。
+
+- 证书和口令放在仓库的 Actions 加密变量 `MACOS_SIGN_P12_BASE64`、`MACOS_SIGN_P12_PASSWORD` 里。两个变量都不存在时，构建退回 ad-hoc 签名。
+- [`mac-fixed-sign.sh`](mac-fixed-sign.sh) 在打包前导入证书，并把上游脚本里的 ad-hoc 签名请求换成这张证书；上游脚本本身不改。
+- [`mac-verify-signature.sh`](mac-verify-signature.sh) 检查打好的应用：配置了证书却没有用它签名时，构建失败，不会发布。
+- Actions 里的 **Test macOS fixed signing** 用两分钟验证证书在 macOS 构建机上能用，换证书后先跑它。
+- 这不是苹果签发的证书，也没有公证：首次打开仍会被 Gatekeeper 拦截。
+- 换证书后签名要求随之改变，需要在 Mac 上重新授权一次。
 
 ## 安装
 
 只需要在**被控端**安装；控制端（包括官方的 iOS / Android 客户端）用官方版本即可，协议没有改动。
 
-安装包未签名：
+安装包没有微软或苹果的开发者签名：
 
 - Windows 可能提示未知发布者。
-- macOS 的 pkg 没有 Developer ID 签名和公证，直接双击会被拦截，需要在访达里右键选择“打开”，或到“系统设置 → 隐私与安全性”里点“仍要打开”。应用是 ad-hoc 签名，每次升级后可能要重新授予“屏幕录制”和“辅助功能”权限。
+- macOS 的 pkg 没有 Developer ID 签名和公证，直接双击会被拦截，需要在访达里右键选择“打开”，或到“系统设置 → 隐私与安全性”里点“仍要打开”。
+- macOS 从官方版或 ad-hoc 签名的旧版换到固定签名的版本时，要重新授权一次：退出 CrossDesk，在终端执行下面两条，再打开 CrossDesk 重新授予“屏幕录制”和“辅助功能”。之后在固定签名的版本之间升级不用再做。
+
+```bash
+tccutil reset ScreenCapture cn.crossdesk.app
+tccutil reset Accessibility cn.crossdesk.app
+```
 
 自行构建的版本不带更新验签公钥，不会在应用内自动安装更新，因此不会被官方版本覆盖；要升级时从本仓库的 Releases 下载新版本安装。
 

@@ -15,6 +15,15 @@ on:
         required: false
         type: boolean
         default: false
+      only:
+        description: "Limit this run to one platform."
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
 
 permissions:
   actions: write
@@ -56,6 +65,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.upstream_tag }}
           FORCE: ${{ inputs.force }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           tag="${INPUT_TAG:-}"
@@ -81,6 +91,12 @@ jobs:
           windows=$(need "crossdesk-win-x64-${tag}-5k.exe")
           mac_arm64=$(need "crossdesk-macos-arm64-${tag}-5k.pkg")
           mac_x64=$(need "crossdesk-macos-x64-${tag}-5k.pkg")
+          # A manual run can be limited to one platform, e.g. to rebuild only
+          # the macOS installers with `force`.
+          case "${ONLY:-all}" in
+            windows) mac_arm64=false; mac_x64=false ;;
+            macos) windows=false ;;
+          esac
           macos=false
           if [[ "$mac_arm64" == true || "$mac_x64" == true ]]; then macos=true; fi
           build=false
@@ -311,11 +327,32 @@ jobs:
           xmake f --target_minver=${MACOSX_DEPLOYMENT_TARGET} --CROSSDESK_VERSION=${VERSION_NUM} --USE_CUDA=false -vyD
           xmake b -vy crossdesk
 
+      - name: Prepare fixed signing identity
+        # The secrets reach this step only, after upstream's code has been
+        # built. Without them the app keeps upstream's ad-hoc signature.
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: bash ./_5k/mac-fixed-sign.sh
+
       - name: Package CrossDesk app
         timeout-minutes: 10
         run: |
+          # Upstream signs ad-hoc when it has no Developer ID. With the fixed
+          # certificate prepared, its `codesign --sign -` calls are answered
+          # with that certificate instead (see mac-fixed-sign.sh).
+          if [[ -n "${CROSSDESK_5K_SIGN_BIN:-}" ]]; then
+            export PATH="${CROSSDESK_5K_SIGN_BIN}:${PATH}"
+          fi
           chmod +x ./apps/desktop/scripts/macos/pkg_${{ matrix.arch }}.sh
           ./apps/desktop/scripts/macos/pkg_${{ matrix.arch }}.sh ${VERSION_NUM}
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          if [[ -f ./_5k/mac-fixed-sign.sh ]]; then
+            bash ./_5k/mac-fixed-sign.sh --cleanup
+          fi
 
       - name: Verify packaged app
         run: |
@@ -331,6 +368,10 @@ jobs:
           fi
 
           ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "${{ matrix.binary_arch }}" "${EXPECTED_MACOS_SDK}"
+
+          # With the fixed certificate configured, an app signed any other way
+          # must not be published.
+          bash ./_5k/mac-verify-signature.sh "${APP_PATH}"
 
       - name: Collect installer
         id: pkg
@@ -396,7 +437,9 @@ jobs:
             echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/$(git -C upstream rev-parse HEAD)"
             echo "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$(git -C upstream/deps/submodules/minirtc rev-parse HEAD)"
             echo
-            echo "Unsigned, unofficial builds. Changes applied to MiniRTC:"
+            echo "Unofficial builds without an Apple or Microsoft developer signature. The macOS apps are signed with this repository's own self-signed certificate when one is configured (see the README), otherwise ad-hoc."
+            echo
+            echo "Changes applied to MiniRTC:"
             echo
             echo '```diff'
             git -C upstream/deps/submodules/minirtc --no-pager diff
