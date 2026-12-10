@@ -1,6 +1,6 @@
 # crossdesk-5k
 
-[CrossDesk](https://github.com/kunkundi/crossdesk) 的非官方自动构建：把被控端的视频编码上限从 3840×2160 提高到 5120×2880，其余与上游发布版一致。
+[CrossDesk](https://github.com/kunkundi/crossdesk) 的非官方自动构建：把被控端的视频编码上限从 3840×2160 提高到 5120×2880。另外有两处改动：没接显示器的 Mac 可以用 Retina 和 5K 的虚拟显示器；配置后，应用内更新走本仓库自己的更新通道。其余与上游发布版一致。
 
 构建两个安装包：
 
@@ -16,9 +16,10 @@ macOS 只构建 Apple 芯片版，不构建 Intel 版。
 GitHub Actions 每天检查两次上游的最新发布版。发现还没构建过的版本时：
 
 1. 检出上游对应标签的源码和 MiniRTC 子模块；
-2. 运行 [`patch-5k.ps1`](patch-5k.ps1) 修改 MiniRTC；
+2. 运行 [`patch-5k.ps1`](patch-5k.ps1) 修改 MiniRTC，运行 [`patch-app.ps1`](patch-app.ps1) 修改 CrossDesk 应用本身；
 3. 按上游自己的 Windows / macOS 构建步骤编译、打包；
-4. 把安装包发布到本仓库的 [Releases](../../releases)，标签为 `<上游标签>-5k`。
+4. 把安装包发布到本仓库的 [Releases](../../releases)，标签为 `<上游标签>-5k`；
+5. 配置了更新通道时，把签名的更新清单和安装包发布到更新站点。
 
 各平台互不影响：某个平台构建失败时，其余平台照常发布，下次运行只补缺失的那个。
 
@@ -36,13 +37,83 @@ GitHub Actions 每天检查两次上游的最新发布版。发现还没构建�
 
 码率上限没有改动。
 
+| 文件（CrossDesk） | 改动 | 匹配不上时 |
+| --- | --- | --- |
+| `apps/desktop/src/platform/macos/virtual_display/headless_display.mm` | 无头 Mac 的虚拟显示器打开 HiDPI，上限提到 5120×2880 | 跳过这组改动并给出警告，构建继续 |
+| `apps/desktop/src/version_checker/version_checker.h` | 更新检查地址换成本仓库的更新站点（仅在配置了更新通道时） | 构建失败 |
+| `apps/desktop/src/updater/update_core.cpp` | 安装包下载源换成本仓库的更新站点（仅在配置了更新通道时） | 构建失败 |
+
+每组改动要么全部应用，要么都不应用。被跳过的改动会写在该版本 Release 的说明里。
+
+## 无头 Mac 的 Retina 与 5K
+
+Mac 没接显示器时，CrossDesk 会自己建一块虚拟显示器。上游把它固定为普通分辨率（非 HiDPI），最大 3840×2160，所以无头的 Mac 既没有 Retina 效果，也到不了 5K。
+
+本仓库的构建把这块虚拟显示器改为 HiDPI，像素上限提到 5120×2880。预期的分辨率选项：
+
+| 远端分辨率 | 实际像素 | 效果 |
+| --- | --- | --- |
+| 1920×1080（默认） | 3840×2160 | Retina |
+| 2560×1440 | 5120×2880 | Retina，5K |
+| 3840×2160、5120×2880 | 与分辨率相同 | 普通分辨率，界面元素很小 |
+
+- 只影响无头时的虚拟显示器。接了真实显示器、显示器诱骗器或其他虚拟显示器软件时，CrossDesk 不建这块屏，这项改动不起作用。隐私屏用的虚拟显示器保持上游的普通分辨率。
+- macOS 拒绝 HiDPI 配置时，退回上游的普通配置。
+- 默认分辨率的实际像素从 1920×1080 变成 3840×2160，占用的带宽和编码开销相应增加。
+- 这项改动用的是 macOS 的私有接口，没有在真机上验证过。升级后先在一台无头 Mac 上确认画面、光标和帧率正常。
+
+## 应用内更新通道
+
+上游的应用内更新只认上游自己的服务器和安装包。按下面配置后，本仓库的构建改为：
+
+- 向 `https://<更新站点>/version.json` 检查新版本，只有本仓库的 5K 版编译完成后才会提示更新；
+- 点更新时从 `https://<更新站点>/` 下载本仓库的安装包；
+- 只安装带本仓库签名的更新。清单里每个安装包的大小和 SHA-256 用 Ed25519 私钥签名，公钥编译在应用里。
+
+更新站点由 GitHub Pages 提供，内容是 [`make-update-manifest.mjs`](make-update-manifest.mjs) 生成的 `version.json` 和当前版本的两个安装包。
+
+### 配置
+
+1. 生成签名密钥（Git Bash、macOS 或 Linux）。第二条命令输出的 64 位十六进制串是公钥：
+
+   ```bash
+   openssl genpkey -algorithm ED25519 -out crossdesk-update-key.pem
+   openssl pkey -in crossdesk-update-key.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
+   ```
+
+2. 在仓库的 Settings → Secrets and variables → Actions 里添加：
+
+   | 类型 | 名称 | 值 |
+   | --- | --- | --- |
+   | Variable | `CROSSDESK_5K_UPDATE_HOST` | 更新站点的域名，例如 `update.example.com`，不带 `https://` |
+   | Variable | `CROSSDESK_UPDATE_PUBLIC_KEY` | 上一步的公钥 |
+   | Secret | `CROSSDESK_UPDATE_PRIVATE_KEY` | `crossdesk-update-key.pem` 的全部内容 |
+
+   两个 Variable 要么都设，要么都不设；只设一个时构建会报错。都不设时，构建保持上游的更新通道。
+
+3. 在 Settings → Pages 里把 Source 设为 **GitHub Actions**，Custom domain 填更新站点的域名。
+4. 在域名的 DNS 里加一条 CNAME：更新站点的域名指向 `<GitHub 用户名>.github.io`。先做第 3 步再加 DNS，避免域名被别人的 Pages 站点占用。证书签发后在 Pages 设置里勾选 Enforce HTTPS。
+5. 用 `force` 手动运行一次 **Build CrossDesk 5K**。这次构建出的安装包才带有更新通道；发布后更新站点会自动上线。
+6. 在每台机器上手动安装一次这个版本。之后的版本在应用内更新。
+
+私钥要离线备份并妥善保管：拿到它的人可以让所有机器在点更新后装上任意程序；丢失后只能换一对密钥重新构建，再在每台机器上手动安装一次。
+
+### 限制
+
+- **Windows 上远程点更新会卡住。** 上游的更新流程在应用退出之后才弹出 UAC，这时远程会话已经断开，没人能确认。UAC 超时后更新取消，旧版自动重新打开。坐在机器前点更新不受影响；macOS 的授权框在应用退出之前出现，远程可以输入密码。
+- **两个平台的安装包都发布后，更新通道才前进。** 应用要求清单里每个平台的版本一致。某个平台构建失败时，另一个平台也暂时收不到应用内更新，可以从 Releases 手动下载。
+- **同一个上游版本重新构建不会下发。** 应用只比较版本号。修了补丁后重新构建的同版本安装包，要手动安装。
+- 更新通道只会前进：站点上已有更新的版本时，旧版本不会覆盖它。
+
 ## 手动构建
 
 在 Actions 页面运行 **Build CrossDesk 5K**：
 
 - `upstream_tag`：指定上游发布标签，留空为最新版；
 - `force`：该版本已构建过时强制重新构建；
-- `only`：只构建 `windows` 或 `macos`，默认 `all`。
+- `only`：只构建 `windows` 或 `macos`，默认 `all`；
+- `dry_run`：只编译，安装包留在这次运行的 Artifacts 里，不发布 Release，也不动更新站点。改了补丁后先用它在分支上验证能否编译；
+- `publish_site`：没有需要构建的平台时，也重新发布一次更新站点。
 
 ## macOS 固定签名
 
@@ -78,7 +149,10 @@ tccutil reset ScreenCapture cn.crossdesk.app
 tccutil reset Accessibility cn.crossdesk.app
 ```
 
-自行构建的版本不带更新验签公钥，不会在应用内自动安装更新，因此不会被官方版本覆盖；要升级时从本仓库的 Releases 下载新版本安装。
+升级方式取决于构建时有没有配置更新通道：
+
+- 配置了：应用内提示的是本仓库的新版本，点更新即可，见上面的“应用内更新通道”。
+- 没配置：构建不带更新验签公钥，不会在应用内自动安装更新，因此不会被官方版本覆盖。应用仍会提示上游有新版本，但下载链接指向官方安装包，不要点；要升级时从本仓库的 Releases 下载新版本安装。
 
 ## 许可
 
