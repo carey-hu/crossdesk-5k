@@ -1,0 +1,83 @@
+name: Test macOS fixed signing
+
+# A two-minute check that the repository's signing certificate still works on
+# the macOS runners, without waiting for a full build. Run it by hand after
+# replacing the MACOS_SIGN_P12_* secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sign-test:
+    name: Sign a sample app (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Prepare fixed signing identity
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          sw_vers
+          bash ./mac-fixed-sign.sh
+
+      - name: Sign two different builds the way upstream does
+        run: |
+          set -euo pipefail
+          if [[ -z "${CROSSDESK_5K_SIGN_HASH:-}" ]]; then
+            echo "::error::The signing identity was not prepared. Are the MACOS_SIGN_P12_* secrets set?"
+            exit 1
+          fi
+          export PATH="${CROSSDESK_5K_SIGN_BIN}:${PATH}"
+
+          build() {
+            local app="$1" value="$2"
+            rm -rf "$app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
+            printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<plist version="1.0"><dict>' \
+              '<key>CFBundleIdentifier</key><string>cn.crossdesk.signtest</string>' \
+              '<key>CFBundleExecutable</key><string>Sample</string>' \
+              '<key>CFBundlePackageType</key><string>APPL</string>' \
+              '</dict></plist>' > "$app/Contents/Info.plist"
+            echo "int value(void) { return ${value}; }" |
+              xcrun clang -x c -dynamiclib - -o "$app/Contents/Frameworks/libsample.dylib"
+            echo "int main(void) { return ${value}; }" |
+              xcrun clang -x c - -o "$app/Contents/MacOS/Sample"
+            # The same calls upstream's sign_app.sh makes for an ad-hoc build.
+            codesign --force --sign - "$app/Contents/Frameworks/libsample.dylib"
+            codesign --force --sign - "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          }
+
+          first="${RUNNER_TEMP}/first/Sample.app"
+          second="${RUNNER_TEMP}/second/Sample.app"
+          mkdir -p "$(dirname "$first")" "$(dirname "$second")"
+          build "$first" 1
+          build "$second" 2
+          bash ./mac-verify-signature.sh "$first"
+          bash ./mac-verify-signature.sh "$second"
+
+          one="$(/usr/bin/codesign --display -r- "$first" 2>&1 | sed -n 's/^designated => //p')"
+          two="$(/usr/bin/codesign --display -r- "$second" 2>&1 | sed -n 's/^designated => //p')"
+          if [[ -z "$one" || "$one" != "$two" ]]; then
+            echo "::error::Two builds do not share one designated requirement."
+            printf '  first:  %s\n  second: %s\n' "$one" "$two" >&2
+            exit 1
+          fi
+          echo "Both builds share one designated requirement: $one" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing keychain
+        if: always()
+        run: bash ./mac-fixed-sign.sh --cleanup
