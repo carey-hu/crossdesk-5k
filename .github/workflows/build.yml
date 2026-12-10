@@ -25,9 +25,12 @@ on:
           - windows
           - macos
 
+# Read-only by default. The build jobs run upstream's build scripts, its
+# composite action and third-party packages, so their token must not be able
+# to change this repository or its releases. Jobs that need more ask for it
+# themselves.
 permissions:
-  actions: write
-  contents: write
+  contents: read
 
 concurrency:
   group: build-5k
@@ -42,6 +45,12 @@ jobs:
   check:
     name: Check upstream release
     runs-on: ubuntu-latest
+    permissions:
+      # `actions: write` is only for "Keep the schedule alive" below. That step
+      # may fail without failing the job, so losing this permission would go
+      # unnoticed until GitHub pauses the schedule.
+      actions: write
+      contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       build: ${{ steps.resolve.outputs.build }}
@@ -139,6 +148,8 @@ jobs:
     needs: check
     if: needs.check.outputs.windows == 'true'
     runs-on: windows-2022
+    permissions:
+      contents: read
     timeout-minutes: 180
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -261,6 +272,8 @@ jobs:
             binary_arch: arm64
             runner: ${{ needs.check.outputs.mac_arm64_runner }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     timeout-minutes: 180
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -387,6 +400,10 @@ jobs:
     # others. The failed platform is retried on the next run.
     if: always() && needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      # The only job that writes: it creates the release and uploads to it.
+      # It checks upstream out to quote the diff, but runs none of its code.
+      contents: write
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
     steps:

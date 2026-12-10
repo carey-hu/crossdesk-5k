@@ -3,6 +3,9 @@
 # Every edit must match the upstream source exactly once. If upstream rewrites
 # the code, the script throws and the build fails instead of silently shipping
 # an unpatched binary.
+#
+# After the edits, the script also fails if MiniRTC spells out 3840x2160
+# anywhere it does not already know about (see step 4).
 param(
   [Parameter(Mandatory = $true)]
   [string]$MiniRtcDir,
@@ -67,5 +70,87 @@ Edit-Source -Optional `
   -Pattern '(config\.max_frame_rate,\s*\{\},\s*)kMaxVideoPixels(\s*\))' `
   -Replacement '${1}3840 * 2160${2}' `
   -DonePattern 'config\.max_frame_rate,\s*\{\},\s*3840 \* 2160'
+
+# 4. Look for 4K limits this script does not know about.
+#
+#    The edits above fail when upstream rewrites the code they target, but
+#    they cannot notice a second ceiling added somewhere else: the build would
+#    succeed and quietly go back to 4K. So every line of MiniRTC that still
+#    spells out 3840x2160 must be one of the known, harmless ones listed here.
+#    Anything else stops the build until someone has read it.
+#
+#    This catches the usual spellings, not every possible way to write a
+#    limit. Each entry is the file name, the line without its comment, and how
+#    many times it may appear.
+$Known4K = @(
+  # A step of the resolution ladder, now below the 5K step added in edit 2.
+  @{ File = 'resolution_adapter.cpp'; Line = '^\{\s*3840,\s*2160\s*\},$'; Max = 1; Seen = 0 }
+  # Defaults, replaced by the configured size when the encoder starts.
+  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_width_\s*=\s*3840;$'; Max = 1; Seen = 0 }
+  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_height_\s*=\s*2160;$'; Max = 1; Seen = 0 }
+  # Edit 3: browser controllers stay at 4K on purpose.
+  @{ File = 'web_video_limits.cpp'; Line = '^config\.max_frame_rate,\s*\{\},\s*3840 \* 2160\);$'; Max = 1; Seen = 0 }
+)
+
+$srcDir = Join-Path $MiniRtcDir "src"
+if (!(Test-Path -LiteralPath $srcDir)) {
+  throw "Directory not found: src. Upstream moved it; update patch-5k.ps1."
+}
+$srcRoot = (Resolve-Path -LiteralPath $srcDir).Path
+
+# A number as C++ writes it: 3840, 3840LL, 3840.0f, but not 13840 or 3840.5.
+function Get-NumberPattern([string]$Value) {
+  return "(?<![\w.])$Value(?:\.0+)?[fFuUlL]{0,3}(?![\w.])"
+}
+$width4K = Get-NumberPattern "3840"
+$height4K = Get-NumberPattern "2160"
+$area4K = Get-NumberPattern "8294400"
+$sizeWord = 'width|height|pixel|resolution|4k'
+$sourceExtensions = @('.h', '.hh', '.hpp', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.m', '.mm')
+
+$unknown = New-Object System.Collections.Generic.List[string]
+$knownCount = 0
+$sourceFiles = Get-ChildItem -LiteralPath $srcRoot -Recurse -File |
+  Where-Object { $sourceExtensions -contains $_.Extension.ToLowerInvariant() } |
+  Sort-Object FullName
+foreach ($file in $sourceFiles) {
+  $text = [System.IO.File]::ReadAllText($file.FullName)
+  # Most files mention none of the numbers; skip them without a line scan.
+  if ($text -notmatch "3'?840|2'?160|8'?294'?400") { continue }
+
+  $relPath = $file.FullName.Substring($srcRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+  $lineNumber = 0
+  foreach ($line in ($text -split "\r?\n")) {
+    $lineNumber++
+    # Drop the trailing comment and C++ digit separators (3'840).
+    $code = (($line -replace '//.*$', '') -replace "(?<=\d)'(?=\d)", '').Trim()
+    $hasWidth = $code -match $width4K
+    $hasHeight = $code -match $height4K
+    # Both numbers on one line, their product, or one of them next to a word
+    # that says it is a picture size.
+    $suspect = ($hasWidth -and $hasHeight) -or ($code -match $area4K) -or
+      (($hasWidth -or $hasHeight) -and ($code -match $sizeWord))
+    if (!$suspect) { continue }
+
+    $isKnown = $false
+    foreach ($known in $Known4K) {
+      if ($known.File -ceq $file.Name -and $known.Seen -lt $known.Max -and $code -match $known.Line) {
+        $known.Seen++
+        $isKnown = $true
+        break
+      }
+    }
+    if ($isKnown) { $knownCount++ } else { $unknown.Add("  src/${relPath}:${lineNumber}: $code") }
+  }
+}
+
+if ($unknown.Count -gt 0) {
+  $found = $unknown -join [Environment]::NewLine
+  throw ("MiniRTC spells out 3840x2160 in $($unknown.Count) place(s) patch-5k.ps1 does not know:" +
+    [Environment]::NewLine + $found + [Environment]::NewLine +
+    "Upstream may have added another 4K ceiling. Read each line: if it limits the encoded size, " +
+    "patch it in this script; if it is harmless, add it to `$Known4K.")
+}
+Write-Host "4K scan: $knownCount known line(s), nothing new."
 
 Write-Host "5K patch applied: encode ceiling is now ${Width}x${Height}."
