@@ -13,7 +13,7 @@ macOS 只构建 Apple 芯片版，不构建 Intel 版。
 
 ## 工作方式
 
-GitHub Actions 每天检查两次上游的最新发布版。发现还没构建过的版本时：
+GitHub Actions 每小时检查一次上游的最新发布版。GitHub 的定时触发会延迟，偶尔会丢，所以实际间隔可能是几个小时。发现还没构建过的版本时：
 
 1. 检出上游对应标签的源码和 MiniRTC 子模块；
 2. 运行 [`patch-5k.ps1`](patch-5k.ps1) 修改 MiniRTC，运行 [`patch-app.ps1`](patch-app.ps1) 修改 CrossDesk 应用本身；

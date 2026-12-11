@@ -2,8 +2,14 @@ name: Build CrossDesk 5K
 
 on:
   schedule:
-    # Twice a day (UTC). Builds only when upstream has a release not built yet.
-    - cron: "23 1,13 * * *"
+    # Every hour. Builds only when upstream has a release not built yet;
+    # otherwise the run ends after the check job, in a few seconds.
+    #
+    # GitHub delays scheduled runs under load and sometimes drops them. With
+    # two slots a day, two of the first four never ran and one started two
+    # hours late, so a new upstream release waited most of a day. Hourly
+    # slots make one late or lost run cost an hour instead of twelve.
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       upstream_tag:
