@@ -32,10 +32,13 @@ GitHub Actions 每小时检查一次上游的最新发布版。GitHub 的定时�
 | 文件（MiniRTC） | 改动 |
 | --- | --- |
 | `src/media/resolution_adapter/video_resolution_limit.h` | `kMaxVideoPixels`：`3840 * 2160` → `5120 * 2880` |
-| `src/media/resolution_adapter/resolution_adapter.cpp` | 分辨率阶梯 `kResolutionSteps` 末尾增加 `{5120, 2880}` |
+| `src/api/screen_bitrate.h`（上游 v1.7.10 起） | 高画质的像素上限：`3840 * 2160` → `5120 * 2880`；码率档位表 `kScreenBitrateTiers` 末尾增加 5120×2880 一档 |
+| `src/media/resolution_adapter/resolution_adapter.cpp`（上游 v1.7.9 及更早） | 分辨率阶梯 `kResolutionSteps` 末尾增加 `{5120, 2880}` |
 | `src/transport/web_video_limits.cpp` | 浏览器控制端保持 4K 上限 |
 
-码率上限没有改动。
+脚本按源码里有没有 `src/api/screen_bitrate.h` 判断上游是哪种结构，两种都能打。
+
+4K 及以下画面的码率上限没有改动。上游从 v1.7.10 起按分辨率档位设定码率，档位之间按直线取值；补丁加的 5K 一档沿着上游最后两档（1440p 到 4K）的直线往上延伸，不另外定数值。按上游 v1.7.10 的档位表，5K 在 60 帧时推荐 72 Mbps、上限 98 Mbps（4K 是 50 / 64）。上游调整档位表时，5K 这一档跟着变；上游自己在 4K 之上加了档位时，构建会失败，需要重新确认补丁。实际码率仍受网络和应用里的带宽设置限制。
 
 | 文件（CrossDesk） | 改动 | 匹配不上时 |
 | --- | --- | --- |

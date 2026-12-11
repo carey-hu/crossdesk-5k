@@ -55,13 +55,80 @@ Edit-Source `
   -Replacement ('${1}' + "$Width * $Height" + '${2}') `
   -DonePattern "kMaxVideoPixels\s*=\s*$Width\s*\*\s*$Height\s*;"
 
-# 2. Resolution ladder. Step-wise upgrades stop at its last entry, so 4K must
-#    no longer be the top tier.
-Edit-Source `
-  -RelPath "src/media/resolution_adapter/resolution_adapter.cpp" `
-  -Pattern '(kResolutionSteps\[\]\s*=\s*\{(?:(?!\};)[\s\S])*?\{3840,\s*2160\},[^\r\n]*)(\r?\n)(\s*\};)' `
-  -Replacement ('${1}${2}' + "    {$Width, $Height},  // 5K" + '${2}${3}') `
-  -DonePattern "\{$Width,\s*$Height\},"
+# Adds a tier for the new ceiling to MiniRTC's table of screen bitrates.
+#
+# The table lists, per resolution, the recommended and the maximum bitrate at
+# 60 fps, and MiniRTC interpolates in a straight line between two tiers. The
+# new tier continues the line through the last two tiers, so it carries
+# upstream's own tuning forward instead of numbers chosen here: if upstream
+# retunes the table, the new tier follows.
+function Add-ScreenBitrateTier {
+  param([Parameter(Mandatory = $true)][string]$RelPath)
+
+  $path = Join-Path $MiniRtcDir $RelPath
+  $text = [System.IO.File]::ReadAllText($path)
+  if ([regex]::IsMatch($text, "\{\s*$Width,\s*$Height,\s*\d+,\s*\d+\s*\},")) {
+    Write-Host "already patched: $RelPath (tier)"
+    return
+  }
+
+  $table = [regex]::Match($text,
+    'kScreenBitrateTiers\[\]\s*=\s*\{(?<body>(?:(?!\};)[\s\S])*?,)[ \t]*(?<nl>\r?\n)(?<close>[ \t]*\};)')
+  $tiers = [regex]::Matches($table.Groups['body'].Value,
+    '\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}')
+  if (!$table.Success -or $tiers.Count -lt 2) {
+    throw "Cannot read kScreenBitrateTiers in $RelPath. Upstream changed this code; update patch-5k.ps1."
+  }
+  $top = $tiers[$tiers.Count - 1]
+  $below = $tiers[$tiers.Count - 2]
+  if ($top.Groups[1].Value -ne '3840' -or $top.Groups[2].Value -ne '2160') {
+    throw ("The top tier in $RelPath is $($top.Groups[1].Value)x$($top.Groups[2].Value), not 3840x2160. " +
+      "Upstream changed the table; update patch-5k.ps1.")
+  }
+
+  $topPixels = [double]$top.Groups[1].Value * [double]$top.Groups[2].Value
+  $belowPixels = [double]$below.Groups[1].Value * [double]$below.Groups[2].Value
+  $newPixels = [double]$Width * [double]$Height
+  if ($newPixels -le $topPixels -or $topPixels -le $belowPixels) {
+    throw "Cannot extend kScreenBitrateTiers in $RelPath to ${Width}x${Height}."
+  }
+  # Columns 3 and 4: recommended and maximum kbps at 60 fps, rounded like
+  # upstream's own entries.
+  $values = foreach ($column in 3, 4) {
+    $topValue = [double]$top.Groups[$column].Value
+    $slope = ($topValue - [double]$below.Groups[$column].Value) / ($topPixels - $belowPixels)
+    [int]([math]::Round(($topValue + $slope * ($newPixels - $topPixels)) / 1000.0) * 1000)
+  }
+
+  $newline = $table.Groups['nl'].Value
+  $tier = "    {$Width, $Height, $($values[0]), $($values[1])},"
+  $at = $table.Groups['nl'].Index
+  $text = $text.Substring(0, $at) + $newline + $tier + $text.Substring($at)
+  [System.IO.File]::WriteAllText($path, $text, $utf8NoBom)
+  Write-Host "patched: $RelPath (tier ${Width}x${Height}: $($values[0]) / $($values[1]) kbps at 60 fps)"
+}
+
+# 2. The ceiling of the highest quality level, and the top of the resolution
+#    ladder. Step-wise upgrades stop at the ladder's last entry, so 4K must no
+#    longer be the top tier.
+$tiersHeader = "src/api/screen_bitrate.h"
+if (Test-Path -LiteralPath (Join-Path $MiniRtcDir $tiersHeader)) {
+  # Upstream v1.7.10 and later: the ladder is a table of bitrate tiers, and
+  # each quality level has its own pixel ceiling next to it.
+  Edit-Source `
+    -RelPath $tiersHeader `
+    -Pattern '(case\s+MiniRtcVideoQualityHigh:\s*return\s+)3840\s*\*\s*2160(\s*;)' `
+    -Replacement ('${1}' + "$Width * $Height" + '${2}') `
+    -DonePattern "MiniRtcVideoQualityHigh:\s*return\s+$Width\s*\*\s*$Height\s*;"
+  Add-ScreenBitrateTier -RelPath $tiersHeader
+} else {
+  # Up to upstream v1.7.9: a plain list of resolution steps.
+  Edit-Source `
+    -RelPath "src/media/resolution_adapter/resolution_adapter.cpp" `
+    -Pattern '(kResolutionSteps\[\]\s*=\s*\{(?:(?!\};)[\s\S])*?\{3840,\s*2160\},[^\r\n]*)(\r?\n)(\s*\};)' `
+    -Replacement ('${1}${2}' + "    {$Width, $Height},  // 5K" + '${2}${3}') `
+    -DonePattern "\{$Width,\s*$Height\},"
+}
 
 # 3. Browser controllers keep the 4K ceiling: their decoders are less
 #    predictable above it. Not required for the desktop client.
@@ -83,7 +150,12 @@ Edit-Source -Optional `
 #    limit. Each entry is the file name, the line without its comment, and how
 #    many times it may appear.
 $Known4K = @(
-  # A step of the resolution ladder, now below the 5K step added in edit 2.
+  # A step of the resolution ladder, now below the 5K step added in edit 2:
+  # the bitrate tier from v1.7.10 on, the plain step before that. The tier
+  # shares its line with other tiers.
+  @{ File = 'screen_bitrate.h'
+     Line = '^(\{\d+,\s*\d+,\s*\d+,\s*\d+\},\s*)*\{3840,\s*2160,\s*\d+,\s*\d+\},(\s*\{\d+,\s*\d+,\s*\d+,\s*\d+\},)*$'
+     Max = 1; Seen = 0 }
   @{ File = 'resolution_adapter.cpp'; Line = '^\{\s*3840,\s*2160\s*\},$'; Max = 1; Seen = 0 }
   # Defaults, replaced by the configured size when the encoder starts.
   @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_width_\s*=\s*3840;$'; Max = 1; Seen = 0 }
