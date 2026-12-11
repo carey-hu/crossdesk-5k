@@ -1,0 +1,79 @@
+name: Check patches against upstream
+
+# An early warning. A few times a day this applies the patches to upstream's
+# development branch, without building anything. When upstream changes the code
+# the patches rely on, this run fails before the change reaches a release, and
+# GitHub mails the failure. Upstream's v1.7.10 rewrite, for one, sat on that
+# branch for a day before the release that broke the build.
+#
+# It only shows that the patches still apply. Whether the result compiles is
+# for the real build to tell.
+on:
+  schedule:
+    # Scheduled runs can be late or dropped (see build.yml); four slots a day
+    # leave enough margin.
+    - cron: "47 */6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - patch-5k.ps1
+      - patch-app.ps1
+      - .github/workflows/canary.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patches:
+    name: Patches apply to ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # What upstream would release today.
+          - name: upstream's development branch
+            minirtc: pinned
+          # MiniRTC changes land in its own repository first.
+          - name: upstream with MiniRTC's development branch
+            minirtc: latest
+    steps:
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: kunkundi/crossdesk
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Move MiniRTC to its development branch
+        if: matrix.minirtc == 'latest'
+        run: |
+          set -euo pipefail
+          cd deps/submodules/minirtc
+          git fetch --depth 1 origin HEAD
+          git checkout --detach FETCH_HEAD
+
+      - name: Checkout 5K patch
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Apply the patches
+        shell: pwsh
+        run: |
+          Write-Host "CrossDesk $(git rev-parse --short HEAD), MiniRTC $(git -C deps/submodules/minirtc rev-parse --short HEAD)"
+          ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
+          # Any host will do here: the point is that upstream's hosts are found.
+          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost update.example.com -ReportPath skipped.txt
+          git -C deps/submodules/minirtc --no-pager diff
+          git --no-pager diff -- apps
+          $skipped = @(Get-Content -LiteralPath skipped.txt | Where-Object { $_ })
+          if ($skipped.Count -gt 0) {
+            # A real build goes on without an optional patch. Here that is the
+            # news: the next release would ship without it.
+            Write-Host "::error::Optional patches no longer apply: $($skipped -join ', ')."
+            exit 1
+          }

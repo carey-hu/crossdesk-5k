@@ -1,11 +1,17 @@
 # Raises MiniRTC's encode ceiling from 4K (3840x2160) to 5K (5120x2880).
 #
-# Every edit must match the upstream source exactly once. If upstream rewrites
-# the code, the script throws and the build fails instead of silently shipping
-# an unpatched binary.
+# The script looks for what the code says, not for where it says it: it does
+# not depend on file, table or variable names, so it survives upstream moving
+# or renaming the code. It works in four steps:
 #
-# After the edits, the script also fails if MiniRTC spells out 3840x2160
-# anywhere it does not already know about (see step 4).
+#   1. Every pixel ceiling written as 3840 * 2160 becomes 5120 * 2880.
+#   2. Every list of resolutions that ends at 3840x2160 gets a 5120x2880 entry.
+#   3. Browser controllers are put back to the 4K ceiling.
+#   4. A check: nothing in MiniRTC may still top out at 3840x2160 unless this
+#      script knows why.
+#
+# If upstream expresses the limit in a way steps 1 and 2 do not recognise,
+# step 4 fails the build instead of letting it quietly go back to 4K.
 param(
   [Parameter(Mandatory = $true)]
   [string]$MiniRtcDir,
@@ -16,159 +22,12 @@ param(
 $ErrorActionPreference = "Stop"
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
-function Edit-Source {
-  param(
-    [Parameter(Mandatory = $true)][string]$RelPath,
-    [Parameter(Mandatory = $true)][string]$Pattern,
-    [Parameter(Mandatory = $true)][string]$Replacement,
-    [Parameter(Mandatory = $true)][string]$DonePattern,
-    [switch]$Optional
-  )
-
-  $path = Join-Path $MiniRtcDir $RelPath
-  if (!(Test-Path -LiteralPath $path)) {
-    if ($Optional) { Write-Warning "skipped (file not found): $RelPath"; return }
-    throw "File not found: $RelPath. Upstream moved it; update patch-5k.ps1."
-  }
-
-  $text = [System.IO.File]::ReadAllText($path)
-  if ([regex]::IsMatch($text, $DonePattern)) {
-    Write-Host "already patched: $RelPath"
-    return
-  }
-
-  $rx = New-Object System.Text.RegularExpressions.Regex $Pattern
-  $count = $rx.Matches($text).Count
-  if ($count -ne 1) {
-    if ($Optional) { Write-Warning "skipped ($count matches): $RelPath"; return }
-    throw "Expected exactly 1 match in $RelPath, found $count. Upstream changed this code; update patch-5k.ps1."
-  }
-
-  [System.IO.File]::WriteAllText($path, $rx.Replace($text, $Replacement), $utf8NoBom)
-  Write-Host "patched: $RelPath"
-}
-
-# 1. Pixel ceiling used by the highest quality level.
-Edit-Source `
-  -RelPath "src/media/resolution_adapter/video_resolution_limit.h" `
-  -Pattern '(inline\s+constexpr\s+int\s+kMaxVideoPixels\s*=\s*)3840\s*\*\s*2160(\s*;)' `
-  -Replacement ('${1}' + "$Width * $Height" + '${2}') `
-  -DonePattern "kMaxVideoPixels\s*=\s*$Width\s*\*\s*$Height\s*;"
-
-# Adds a tier for the new ceiling to MiniRTC's table of screen bitrates.
-#
-# The table lists, per resolution, the recommended and the maximum bitrate at
-# 60 fps, and MiniRTC interpolates in a straight line between two tiers. The
-# new tier continues the line through the last two tiers, so it carries
-# upstream's own tuning forward instead of numbers chosen here: if upstream
-# retunes the table, the new tier follows.
-function Add-ScreenBitrateTier {
-  param([Parameter(Mandatory = $true)][string]$RelPath)
-
-  $path = Join-Path $MiniRtcDir $RelPath
-  $text = [System.IO.File]::ReadAllText($path)
-  if ([regex]::IsMatch($text, "\{\s*$Width,\s*$Height,\s*\d+,\s*\d+\s*\},")) {
-    Write-Host "already patched: $RelPath (tier)"
-    return
-  }
-
-  $table = [regex]::Match($text,
-    'kScreenBitrateTiers\[\]\s*=\s*\{(?<body>(?:(?!\};)[\s\S])*?,)[ \t]*(?<nl>\r?\n)(?<close>[ \t]*\};)')
-  $tiers = [regex]::Matches($table.Groups['body'].Value,
-    '\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}')
-  if (!$table.Success -or $tiers.Count -lt 2) {
-    throw "Cannot read kScreenBitrateTiers in $RelPath. Upstream changed this code; update patch-5k.ps1."
-  }
-  $top = $tiers[$tiers.Count - 1]
-  $below = $tiers[$tiers.Count - 2]
-  if ($top.Groups[1].Value -ne '3840' -or $top.Groups[2].Value -ne '2160') {
-    throw ("The top tier in $RelPath is $($top.Groups[1].Value)x$($top.Groups[2].Value), not 3840x2160. " +
-      "Upstream changed the table; update patch-5k.ps1.")
-  }
-
-  $topPixels = [double]$top.Groups[1].Value * [double]$top.Groups[2].Value
-  $belowPixels = [double]$below.Groups[1].Value * [double]$below.Groups[2].Value
-  $newPixels = [double]$Width * [double]$Height
-  if ($newPixels -le $topPixels -or $topPixels -le $belowPixels) {
-    throw "Cannot extend kScreenBitrateTiers in $RelPath to ${Width}x${Height}."
-  }
-  # Columns 3 and 4: recommended and maximum kbps at 60 fps, rounded like
-  # upstream's own entries.
-  $values = foreach ($column in 3, 4) {
-    $topValue = [double]$top.Groups[$column].Value
-    $slope = ($topValue - [double]$below.Groups[$column].Value) / ($topPixels - $belowPixels)
-    [int]([math]::Round(($topValue + $slope * ($newPixels - $topPixels)) / 1000.0) * 1000)
-  }
-
-  $newline = $table.Groups['nl'].Value
-  $tier = "    {$Width, $Height, $($values[0]), $($values[1])},"
-  $at = $table.Groups['nl'].Index
-  $text = $text.Substring(0, $at) + $newline + $tier + $text.Substring($at)
-  [System.IO.File]::WriteAllText($path, $text, $utf8NoBom)
-  Write-Host "patched: $RelPath (tier ${Width}x${Height}: $($values[0]) / $($values[1]) kbps at 60 fps)"
-}
-
-# 2. The ceiling of the highest quality level, and the top of the resolution
-#    ladder. Step-wise upgrades stop at the ladder's last entry, so 4K must no
-#    longer be the top tier.
-$tiersHeader = "src/api/screen_bitrate.h"
-if (Test-Path -LiteralPath (Join-Path $MiniRtcDir $tiersHeader)) {
-  # Upstream v1.7.10 and later: the ladder is a table of bitrate tiers, and
-  # each quality level has its own pixel ceiling next to it.
-  Edit-Source `
-    -RelPath $tiersHeader `
-    -Pattern '(case\s+MiniRtcVideoQualityHigh:\s*return\s+)3840\s*\*\s*2160(\s*;)' `
-    -Replacement ('${1}' + "$Width * $Height" + '${2}') `
-    -DonePattern "MiniRtcVideoQualityHigh:\s*return\s+$Width\s*\*\s*$Height\s*;"
-  Add-ScreenBitrateTier -RelPath $tiersHeader
-} else {
-  # Up to upstream v1.7.9: a plain list of resolution steps.
-  Edit-Source `
-    -RelPath "src/media/resolution_adapter/resolution_adapter.cpp" `
-    -Pattern '(kResolutionSteps\[\]\s*=\s*\{(?:(?!\};)[\s\S])*?\{3840,\s*2160\},[^\r\n]*)(\r?\n)(\s*\};)' `
-    -Replacement ('${1}${2}' + "    {$Width, $Height},  // 5K" + '${2}${3}') `
-    -DonePattern "\{$Width,\s*$Height\},"
-}
-
-# 3. Browser controllers keep the 4K ceiling: their decoders are less
-#    predictable above it. Not required for the desktop client.
-Edit-Source -Optional `
-  -RelPath "src/transport/web_video_limits.cpp" `
-  -Pattern '(config\.max_frame_rate,\s*\{\},\s*)kMaxVideoPixels(\s*\))' `
-  -Replacement '${1}3840 * 2160${2}' `
-  -DonePattern 'config\.max_frame_rate,\s*\{\},\s*3840 \* 2160'
-
-# 4. Look for 4K limits this script does not know about.
-#
-#    The edits above fail when upstream rewrites the code they target, but
-#    they cannot notice a second ceiling added somewhere else: the build would
-#    succeed and quietly go back to 4K. So every line of MiniRTC that still
-#    spells out 3840x2160 must be one of the known, harmless ones listed here.
-#    Anything else stops the build until someone has read it.
-#
-#    This catches the usual spellings, not every possible way to write a
-#    limit. Each entry is the file name, the line without its comment, and how
-#    many times it may appear.
-$Known4K = @(
-  # A step of the resolution ladder, now below the 5K step added in edit 2:
-  # the bitrate tier from v1.7.10 on, the plain step before that. The tier
-  # shares its line with other tiers.
-  @{ File = 'screen_bitrate.h'
-     Line = '^(\{\d+,\s*\d+,\s*\d+,\s*\d+\},\s*)*\{3840,\s*2160,\s*\d+,\s*\d+\},(\s*\{\d+,\s*\d+,\s*\d+,\s*\d+\},)*$'
-     Max = 1; Seen = 0 }
-  @{ File = 'resolution_adapter.cpp'; Line = '^\{\s*3840,\s*2160\s*\},$'; Max = 1; Seen = 0 }
-  # Defaults, replaced by the configured size when the encoder starts.
-  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_width_\s*=\s*3840;$'; Max = 1; Seen = 0 }
-  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_height_\s*=\s*2160;$'; Max = 1; Seen = 0 }
-  # Edit 3: browser controllers stay at 4K on purpose.
-  @{ File = 'web_video_limits.cpp'; Line = '^config\.max_frame_rate,\s*\{\},\s*3840 \* 2160\);$'; Max = 1; Seen = 0 }
-)
-
 $srcDir = Join-Path $MiniRtcDir "src"
 if (!(Test-Path -LiteralPath $srcDir)) {
   throw "Directory not found: src. Upstream moved it; update patch-5k.ps1."
 }
 $srcRoot = (Resolve-Path -LiteralPath $srcDir).Path
+$sourceExtensions = @('.h', '.hh', '.hpp', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.m', '.mm')
 
 # A number as C++ writes it: 3840, 3840LL, 3840.0f, but not 13840 or 3840.5.
 function Get-NumberPattern([string]$Value) {
@@ -177,52 +36,222 @@ function Get-NumberPattern([string]$Value) {
 $width4K = Get-NumberPattern "3840"
 $height4K = Get-NumberPattern "2160"
 $area4K = Get-NumberPattern "8294400"
-$sizeWord = 'width|height|pixel|resolution|4k'
-$sourceExtensions = @('.h', '.hh', '.hpp', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.m', '.mm')
+# The pixel count of a 4K picture: 3840 * 2160, 2160 * 3840, or 8294400.
+$ceiling4K = "$width4K\s*\*\s*$height4K|$height4K\s*\*\s*$width4K|$area4K"
+# A list entry for 3840x2160, with any further numeric columns: {3840, 2160, ...}
+$entry4K = '\{\s*3840\s*,\s*2160(?:\s*,\s*\d+)*\s*\}'
+$entryNew = "\{\s*$Width\s*,\s*$Height(?:\s*,\s*\d+)*\s*\}"
 
-$unknown = New-Object System.Collections.Generic.List[string]
-$knownCount = 0
-$sourceFiles = Get-ChildItem -LiteralPath $srcRoot -Recurse -File |
-  Where-Object { $sourceExtensions -contains $_.Extension.ToLowerInvariant() } |
-  Sort-Object FullName
-foreach ($file in $sourceFiles) {
-  $text = [System.IO.File]::ReadAllText($file.FullName)
-  # Most files mention none of the numbers; skip them without a line scan.
-  if ($text -notmatch "3'?840|2'?160|8'?294'?400") { continue }
+# Lines that keep 3840 * 2160 on purpose. Step 1 leaves them alone and step 4
+# accepts them.
+$Keep4K = @(
+  # Step 3: browser controllers.
+  'config\.max_frame_rate,\s*\{\},\s*3840 \* 2160\s*\)'
+)
+# Lines that name 3840 or 2160 without limiting anything: the file name and
+# the line without its comment.
+$Known4K = @(
+  # Defaults, replaced by the configured size when the encoder starts.
+  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_width_\s*=\s*3840;$' }
+  @{ File = 'openh264_encoder.h'; Line = '^uint32_t\s+frame_height_\s*=\s*2160;$' }
+)
 
-  $relPath = $file.FullName.Substring($srcRoot.Length).TrimStart('\', '/') -replace '\\', '/'
-  $lineNumber = 0
-  foreach ($line in ($text -split "\r?\n")) {
-    $lineNumber++
-    # Drop the trailing comment and C++ digit separators (3'840).
-    $code = (($line -replace '//.*$', '') -replace "(?<=\d)'(?=\d)", '').Trim()
-    $hasWidth = $code -match $width4K
-    $hasHeight = $code -match $height4K
-    # Both numbers on one line, their product, or one of them next to a word
-    # that says it is a picture size.
-    $suspect = ($hasWidth -and $hasHeight) -or ($code -match $area4K) -or
-      (($hasWidth -or $hasHeight) -and ($code -match $sizeWord))
-    if (!$suspect) { continue }
+function Get-RelPath([string]$FullName) {
+  return "src/" + ($FullName.Substring($srcRoot.Length).TrimStart('\', '/') -replace '\\', '/')
+}
 
-    $isKnown = $false
-    foreach ($known in $Known4K) {
-      if ($known.File -ceq $file.Name -and $known.Seen -lt $known.Max -and $code -match $known.Line) {
-        $known.Seen++
-        $isKnown = $true
-        break
+# The source files that mention any of the 4K numbers, or the numbers that
+# replace them, with their text.
+function Get-Candidates {
+  Get-ChildItem -LiteralPath $srcRoot -Recurse -File |
+    Where-Object { $sourceExtensions -contains $_.Extension.ToLowerInvariant() } |
+    Sort-Object FullName |
+    ForEach-Object {
+      $text = [System.IO.File]::ReadAllText($_.FullName)
+      if ($text -match "3'?840|2'?160|8'?294'?400|\b$Width\b|\b$Height\b") {
+        @{ Path = $_.FullName; Name = $_.Name; Rel = (Get-RelPath $_.FullName); Text = $text }
       }
     }
-    if ($isKnown) { $knownCount++ } else { $unknown.Add("  src/${relPath}:${lineNumber}: $code") }
+}
+
+# The code on a line: no trailing comment, no C++ digit separators (3'840).
+function Get-Code([string]$Line) {
+  return (($Line -replace '//.*$', '') -replace "(?<=\d)'(?=\d)", '')
+}
+
+function Test-Keep4K([string]$Code) {
+  foreach ($pattern in $Keep4K) { if ($Code -match $pattern) { return $true } }
+  return $false
+}
+
+# --- 1. Pixel ceilings -------------------------------------------------------
+# Wherever the code computes or names the pixel count of a 4K picture, it means
+# "at most 4K". Raise each of them, whatever constant or function holds it.
+$raised = 0
+foreach ($file in @(Get-Candidates)) {
+  # Split keeps the line endings as separate items, so they survive unchanged.
+  $parts = [regex]::Split($file.Text, '(\r?\n)')
+  $changed = $false
+  for ($i = 0; $i -lt $parts.Count; $i += 2) {
+    $line = $parts[$i]
+    $cut = $line.IndexOf('//')
+    $code = if ($cut -ge 0) { $line.Substring(0, $cut) } else { $line }
+    $comment = if ($cut -ge 0) { $line.Substring($cut) } else { '' }
+    if ($code -notmatch $ceiling4K -or (Test-Keep4K $code)) { continue }
+    $newCode = [regex]::Replace($code, $ceiling4K, {
+        param($match)
+        $value = $match.Value
+        if ($value -match '8294400') { return ($value -replace '8294400', "$([int64]$Width * $Height)") }
+        return (($value -replace '3840', "$Width") -replace '2160', "$Height")
+      })
+    $parts[$i] = $newCode + $comment
+    $changed = $true
+    $raised++
+    Write-Host "raised: $($file.Rel):$([int]($i / 2) + 1): $($newCode.Trim())"
+  }
+  if ($changed) { [System.IO.File]::WriteAllText($file.Path, ($parts -join ''), $utf8NoBom) }
+}
+
+# --- 2. Resolution lists -----------------------------------------------------
+# MiniRTC steps the picture size up along a list of resolutions and stops at
+# its last entry, so a list that ends at 3840x2160 needs one more entry. Any
+# further columns of that entry (bitrates, in upstream's table) continue the
+# straight line through the last two entries: that is how MiniRTC itself
+# interpolates between entries, and it makes the new entry follow upstream when
+# it retunes the list.
+$topEntry = '(?:(?<prev>\{\s*(?<pw>\d+)\s*,\s*(?<ph>\d+)(?<pcols>(?:\s*,\s*\d+)*)\s*\})\s*,(?:[ \t]*//[^\r\n]*)?\s*)?' +
+  '(?<top>\{\s*3840\s*,\s*2160(?<cols>(?:\s*,\s*\d+)*)\s*\})(?<comma>[ \t]*,)?' +
+  '(?<tail>[ \t]*(?://[^\r\n]*)?)(?<nl>\r?\n)(?<close>[ \t]*\}\s*;)'
+
+function Get-Columns([string]$Text) {
+  return @([regex]::Matches($Text, '\d+') | ForEach-Object { [double]$_.Value })
+}
+
+$extended = 0
+foreach ($file in @(Get-Candidates)) {
+  $text = $file.Text
+  if ($text -match $entryNew) { continue }  # this file already has the entry
+  $matches4K = [regex]::Matches($text, $topEntry)
+  for ($m = $matches4K.Count - 1; $m -ge 0; $m--) {
+    $match = $matches4K[$m]
+    $top = @(Get-Columns $match.Groups['cols'].Value)
+    $previous = @(Get-Columns $match.Groups['pcols'].Value)
+    $topPixels = 3840.0 * 2160.0
+    $newPixels = [double]$Width * [double]$Height
+    $columns = @(for ($c = 0; $c -lt $top.Count; $c++) {
+      if ($match.Groups['prev'].Success -and $previous.Count -eq $top.Count) {
+        $previousPixels = [double]$match.Groups['pw'].Value * [double]$match.Groups['ph'].Value
+        $slope = ($top[$c] - $previous[$c]) / ($topPixels - $previousPixels)
+        $value = $top[$c] + $slope * ($newPixels - $topPixels)
+        # Round like the entries it continues: 34000 and 50000 give thousands.
+        $unit = 1
+        while ($unit -lt 1000 -and ($top[$c] % ($unit * 10)) -eq 0 -and ($previous[$c] % ($unit * 10)) -eq 0) {
+          $unit *= 10
+        }
+      } else {
+        # No comparable entry below: keep the same amount per pixel.
+        $value = $top[$c] * $newPixels / $topPixels
+        $unit = 1
+      }
+      [int64]([math]::Round($value / $unit) * $unit)
+    })
+
+    $entry = "{" + ((@($Width, $Height) + $columns) -join ", ") + "},"
+    # The indentation of the line the 4K entry is on, and its comment with the
+    # name changed, if it has one ("// 4K" becomes "// 5K").
+    $lineStart = $text.LastIndexOf("`n", $match.Groups['top'].Index) + 1
+    $indent = [regex]::Match($text.Substring($lineStart), '^[ \t]*').Value
+    $tail = $match.Groups['tail'].Value
+    $note = if ($tail -match '//.*4K') { $tail -replace '4K', '5K' } else { '' }
+    $newline = $match.Groups['nl'].Value
+
+    $at = $match.Groups['nl'].Index
+    $missingComma = if ($match.Groups['comma'].Success) { '' } else { ',' }
+    if ($missingComma) {
+      # Put the comma right after the 4K entry, before any comment.
+      $text = $text.Insert($match.Groups['top'].Index + $match.Groups['top'].Length, ',')
+      $at++
+    }
+    $text = $text.Insert($at, $newline + $indent + $entry + $note)
+    $extended++
+    Write-Host "extended: $($file.Rel): $entry"
+  }
+  if ($text -ne $file.Text) { [System.IO.File]::WriteAllText($file.Path, $text, $utf8NoBom) }
+}
+
+# --- 3. Browser controllers --------------------------------------------------
+# They keep the 4K ceiling: their decoders are less predictable above it. Not
+# required for the desktop client, so a mismatch only warns.
+$browserFile = Join-Path $MiniRtcDir "src/transport/web_video_limits.cpp"
+$browserCap = New-Object System.Text.RegularExpressions.Regex '(config\.max_frame_rate,\s*\{\},\s*)kMaxVideoPixels(\s*\))'
+if (!(Test-Path -LiteralPath $browserFile)) {
+  Write-Warning "browser ceiling not set (file not found): src/transport/web_video_limits.cpp"
+} else {
+  $text = [System.IO.File]::ReadAllText($browserFile)
+  if ($text -match $Keep4K[0]) {
+    Write-Host "already set: browser ceiling"
+  } elseif ($browserCap.Matches($text).Count -eq 1) {
+    [System.IO.File]::WriteAllText($browserFile, $browserCap.Replace($text, '${1}3840 * 2160${2}'), $utf8NoBom)
+    Write-Host "set: browser ceiling stays 3840x2160: src/transport/web_video_limits.cpp"
+  } else {
+    Write-Warning "browser ceiling not set ($($browserCap.Matches($text).Count) matches): src/transport/web_video_limits.cpp"
   }
 }
 
-if ($unknown.Count -gt 0) {
-  $found = $unknown -join [Environment]::NewLine
-  throw ("MiniRTC spells out 3840x2160 in $($unknown.Count) place(s) patch-5k.ps1 does not know:" +
-    [Environment]::NewLine + $found + [Environment]::NewLine +
-    "Upstream may have added another 4K ceiling. Read each line: if it limits the encoded size, " +
-    "patch it in this script; if it is harmless, add it to `$Known4K.")
+# --- 4. Check ----------------------------------------------------------------
+# Steps 1 and 2 recognise the usual ways to write the limit, not every possible
+# one. After them, MiniRTC must satisfy three rules; anything else stops the
+# build until someone has read it.
+#   a. No pixel ceiling is still 3840 * 2160, except the lines kept on purpose.
+#   b. No list still ends at 3840x2160: a file with a 3840x2160 entry also has
+#      a 5120x2880 one. This also stops the build when upstream adds entries
+#      above 4K without a 5120x2880 one; the patch has to be thought over then.
+#   c. No other line pairs 3840 or 2160 with a word for a picture size, such as
+#      a width limit of its own, except the known harmless ones.
+$sizeWord = 'width|height|pixel|resolution|4k'
+$problems = New-Object System.Collections.Generic.List[string]
+$ceilings = 0
+$lists = 0
+foreach ($file in @(Get-Candidates)) {
+  $hasNewEntry = $file.Text -match $entryNew
+  if ($file.Text -match "$Width\s*\*\s*$Height") { $ceilings++ }
+  if ($hasNewEntry) { $lists++ }
+  $lineNumber = 0
+  foreach ($line in ($file.Text -split "\r?\n")) {
+    $lineNumber++
+    $code = (Get-Code $line).Trim()
+    $where = "  $($file.Rel):${lineNumber}: $code"
+    if ($code -match $ceiling4K) {
+      if (!(Test-Keep4K $code)) { $problems.Add("still a 4K ceiling:$where") }
+      continue
+    }
+    if ($code -match $entry4K) {
+      if (!$hasNewEntry) { $problems.Add("list has 3840x2160 but no ${Width}x${Height} entry:$where") }
+      continue
+    }
+    $hasWidth = $code -match $width4K
+    $hasHeight = $code -match $height4K
+    if (!(($hasWidth -and $hasHeight) -or (($hasWidth -or $hasHeight) -and ($code -match $sizeWord)))) { continue }
+    $known = $false
+    foreach ($entry in $Known4K) {
+      if ($entry.File -ceq $file.Name -and $code -match $entry.Line) { $known = $true }
+    }
+    if (!$known) { $problems.Add("unknown mention of 3840 or 2160:$where") }
+  }
 }
-Write-Host "4K scan: $knownCount known line(s), nothing new."
+if ($ceilings -eq 0) {
+  $problems.Add("no pixel ceiling of $Width * $Height anywhere: upstream no longer writes the limit as 3840 * 2160")
+}
 
-Write-Host "5K patch applied: encode ceiling is now ${Width}x${Height}."
+if ($problems.Count -gt 0) {
+  throw ("MiniRTC may still be limited to 3840x2160 ($($problems.Count) finding(s)):" + [Environment]::NewLine +
+    ($problems -join [Environment]::NewLine) + [Environment]::NewLine +
+    "Upstream changed how it writes the limit. Read each line: teach patch-5k.ps1 to raise it, " +
+    "or add it to `$Keep4K or `$Known4K if it is harmless.")
+}
+if ($lists -eq 0) {
+  Write-Warning "no list of resolutions was found or extended; upstream may no longer use one."
+}
+
+Write-Host "check passed: $ceilings file(s) with a ${Width}x${Height} ceiling, $lists with a ${Width}x${Height} list entry."
+Write-Host "5K patch applied: encode ceiling is now ${Width}x${Height} ($raised raised, $extended extended this run)."

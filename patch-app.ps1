@@ -7,11 +7,14 @@
 #
 #   channel  Only with -UpdateHost. The app looks for updates on, and downloads
 #            installers from, this repository's own host instead of upstream's.
+#            Upstream's two update hosts are replaced wherever the app names
+#            them, so moving or renaming the constants does not matter.
 #            Required: a build that was asked for its own update channel must
-#            not ship pointing at upstream's, so a mismatch fails the build.
+#            not ship pointing at upstream's, so a missing host fails the build.
 #
-# A set is applied completely or not at all, and every edit in it must match
-# the upstream source exactly once. Running the script twice changes nothing.
+# A set is applied completely or not at all. Each edit of the hidpi set must
+# match the upstream source exactly once. Running the script twice changes
+# nothing.
 param(
   [Parameter(Mandatory = $true)]
   [string]$SourceDir,
@@ -124,17 +127,51 @@ if ($UpdateHost -ne "") {
   if ($UpdateHost -cnotmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
     throw "UpdateHost must be a bare lowercase host name such as update.example.com, got '$UpdateHost'."
   }
+  # Upstream's two update hosts are replaced wherever the desktop app names
+  # them in a string, whatever constant or file holds them. Each must be found
+  # at least once, or already be replaced; otherwise nothing is written.
   $hostPattern = [regex]::Escape($UpdateHost)
-  Invoke-EditSet -Name "channel" -Edits @(
-    @{ RelPath = "apps/desktop/src/version_checker/version_checker.h"
-       Pattern = '(inline\s+constexpr\s+char\s+kUpdateServerHost\[\]\s*=\s*")version\.crossdesk\.cn("\s*;)'
-       Replacement = ('${1}' + $UpdateHost + '${2}')
-       DonePattern = ('kUpdateServerHost\[\]\s*=\s*"' + $hostPattern + '"\s*;') }
-    @{ RelPath = "apps/desktop/src/updater/update_core.cpp"
-       Pattern = '(constexpr\s+const\s+char\*\s+kDownloadOrigin\s*=\s*")https://downloads\.crossdesk\.cn("\s*;)'
-       Replacement = ('${1}https://' + $UpdateHost + '${2}')
-       DonePattern = ('kDownloadOrigin\s*=\s*"https://' + $hostPattern + '"\s*;') }
+  $hostRules = @(
+    @{ What = "update check host"
+       Old = '(?<=")version\.crossdesk\.cn(?=")'
+       New = $UpdateHost
+       Done = ('"' + $hostPattern + '"') }
+    @{ What = "installer download origin"
+       Old = '(?<=")https://downloads\.crossdesk\.cn(?=["/])'
+       New = "https://$UpdateHost"
+       Done = ('"https://' + $hostPattern + '["/]') }
   )
+  $appRoot = Join-Path $SourceDir "apps/desktop/src"
+  if (!(Test-Path -LiteralPath $appRoot)) {
+    throw "Cannot apply 'channel': directory not found: apps/desktop/src. Update patch-app.ps1."
+  }
+  $appRootPath = (Resolve-Path -LiteralPath $appRoot).Path
+  $pending = @{}
+  foreach ($rule in $hostRules) { $rule.Found = $false }
+  $appFiles = Get-ChildItem -LiteralPath $appRootPath -Recurse -File |
+    Where-Object { @('.h', '.hh', '.hpp', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.m', '.mm') -contains $_.Extension.ToLowerInvariant() } |
+    Sort-Object FullName
+  foreach ($file in $appFiles) {
+    $text = [System.IO.File]::ReadAllText($file.FullName)
+    if ($text -notmatch 'crossdesk\.cn' -and $text -notmatch $hostPattern) { continue }
+    $newText = $text
+    foreach ($rule in $hostRules) {
+      $newText = [regex]::Replace($newText, $rule.Old, $rule.New)
+      if ($newText -match $rule.Done) { $rule.Found = $true }
+    }
+    if ($newText -ne $text) { $pending[$file.FullName] = $newText }
+  }
+  $missing = @($hostRules | Where-Object { !$_.Found } | ForEach-Object { $_.What })
+  if ($missing.Count -gt 0) {
+    throw ("Cannot apply 'channel': upstream's $($missing -join ' and ') no longer appears in apps/desktop/src. " +
+      "Upstream changed its update hosts; update patch-app.ps1.")
+  }
+  foreach ($path in ($pending.Keys | Sort-Object)) {
+    [System.IO.File]::WriteAllText($path, $pending[$path], $utf8NoBom)
+    $rel = "apps/desktop/src/" + ($path.Substring($appRootPath.Length).TrimStart('\', '/') -replace '\\', '/')
+    Write-Host "patched (channel): $rel"
+  }
+  if ($pending.Count -eq 0) { Write-Host "already patched (channel)" }
 } else {
   Write-Host "no update host given: the app keeps upstream's update channel."
 }
