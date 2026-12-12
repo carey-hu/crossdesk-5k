@@ -1,0 +1,163 @@
+name: Hourly relay
+
+# Starts the build check about once an hour without GitHub's schedule trigger.
+#
+# GitHub hardly ever fires scheduled workflows for this repository: of the
+# first 17 slots it ran one, while manual and push runs start within seconds.
+# So this workflow keeps the time itself. Each run starts the checks, then
+# waits in the "hourly-timer" environment, whose wait timer holds the last job
+# back for an hour without using a runner, and then starts the next run.
+#
+# Runs started by a workflow have no user behind them, so GitHub mails nobody
+# when they fail. This workflow therefore opens an issue when a check fails and
+# closes it when the check passes again.
+#
+# To stop the relay, cancel the run that is waiting. Any run of build.yml
+# starts it again when it finds no relay run alive.
+on:
+  workflow_dispatch:
+  # A push that changes this file starts the relay, or takes over at the next
+  # handover if one is already waiting.
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/relay.yml
+
+permissions:
+  contents: read
+
+# One relay at a time. A run started while another is waiting stays pending,
+# and the run the waiting one starts next takes its place, so extra starts
+# never add a second relay.
+concurrency:
+  group: hourly-relay
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  # Title of the issue about this workflow itself.
+  RELAY_ISSUE: 每小时自动检查出错
+
+jobs:
+  tick:
+    name: Start the checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      issues: write
+    outputs:
+      at: ${{ steps.clock.outputs.at }}
+    steps:
+      - name: Note the time
+        id: clock
+        run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Start the build check
+        run: gh workflow run build.yml --ref main
+
+      - name: Start the patch check, four times a day
+        if: ${{ !cancelled() }}
+        run: |
+          hour=$((10#$(date -u +%H)))
+          if (( hour % 6 == 0 )); then gh workflow run canary.yml --ref main; fi
+
+      - name: Report failed checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          # One issue per workflow, opened when its latest finished run failed
+          # and closed when its latest finished run succeeded.
+          report() {
+            local file="$1" title="$2" hint="$3" last conclusion url number
+            last=$(gh run list --workflow "$file" --status completed --limit 1 \
+              --json conclusion,url --jq '.[0] // empty | "\(.conclusion) \(.url)"') || return 1
+            [[ -n "$last" ]] || return 0
+            conclusion=${last%% *}
+            url=${last#* }
+            number=$(gh issue list --state open --limit 100 --json number,title \
+              --jq "[.[] | select(.title == \"$title\")][0].number // empty") || return 1
+            echo "$file: latest finished run $conclusion, open issue: ${number:-none}"
+            case "$conclusion" in
+              success)
+                if [[ -n "$number" ]]; then
+                  gh issue close "$number" --comment "已恢复正常：$url" || return 1
+                fi ;;
+              failure | timed_out | startup_failure)
+                if [[ -z "$number" ]]; then
+                  gh issue create --title "$title" --body "最近一次运行没有成功：$url
+
+          $hint
+
+          恢复正常后，这个问题会自动关闭。" || return 1
+                fi ;;
+            esac
+          }
+          status=0
+          report build.yml "自动构建失败" \
+            "打开上面的链接看是哪一步失败。常见原因是上游改了代码，补丁打不上，需要更新补丁脚本。" || status=1
+          report canary.yml "补丁打不上上游的开发分支" \
+            "上游还没有发版，但下一个版本发布后构建会失败。打开上面的链接看是哪一处打不上，提前更新补丁脚本。" || status=1
+          report relay.yml "$RELAY_ISSUE" \
+            "打开上面的链接看是哪一步失败。只要仓库的 Actions 页面里还有一次 Hourly relay 在等待，自动检查就还在继续。" || status=1
+          exit $status
+
+  again:
+    name: Wait an hour, then start the next run
+    needs: tick
+    # Also after a failed tick: one bad hour must not end the relay. Not after
+    # a cancel: that is how the relay is stopped.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    # The wait timer of this environment is what makes the hour.
+    environment: hourly-timer
+    permissions:
+      actions: write
+      issues: write
+    env:
+      TICK_AT: ${{ needs.tick.outputs.at }}
+      # A real wait is an hour. Anything this short means the timer is missing.
+      MIN_WAIT_SECONDS: 180
+    steps:
+      - name: Start the next run
+        run: |
+          set -euo pipefail
+          # The wait timer is a repository setting. Without it this workflow
+          # would start itself over and over, so make sure the wait happened.
+          since="${TICK_AT:-}"
+          if [[ -z "$since" ]]; then
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+            since=$(date -d "$started" +%s)
+          fi
+          waited=$(( $(date +%s) - since ))
+          echo "Waited $(( waited / 60 )) min $(( waited % 60 )) s."
+          if (( waited < MIN_WAIT_SECONDS )); then
+            echo "::error::The hourly-timer environment has no wait timer, so the relay stops here. Set one under Settings > Environments > hourly-timer, then run this workflow again."
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5; do
+            if gh workflow run relay.yml --ref main; then
+              echo "Started the next run."
+              exit 0
+            fi
+            echo "Attempt $attempt failed."
+            sleep 30
+          done
+          echo "::error::Could not start the next run, so the relay stops here."
+          exit 1
+
+      - name: Report that the relay stopped
+        if: ${{ failure() }}
+        run: |
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$RELAY_ISSUE\")][0].number // empty")
+          body="接力没能启动下一轮，自动检查已经停止：$RUN_URL
+
+          在仓库的 Actions 页面手动运行一次 Hourly relay 或 Build CrossDesk 5K，就会重新开始。恢复正常后，这个问题会自动关闭。"
+          if [[ -z "$number" ]]; then
+            gh issue create --title "$RELAY_ISSUE" --body "$body"
+          else
+            gh issue comment "$number" --body "$body"
+          fi

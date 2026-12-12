@@ -3,15 +3,15 @@ name: Check patches against upstream
 # An early warning. A few times a day this applies the patches to upstream's
 # development branch, without building anything. When upstream changes the code
 # the patches rely on, this run fails before the change reaches a release, and
-# GitHub mails the failure. Upstream's v1.7.10 rewrite, for one, sat on that
-# branch for a day before the release that broke the build.
+# relay.yml opens an issue about it. Upstream's v1.7.10 rewrite, for one, sat
+# on that branch for a day before the release that broke the build.
 #
 # It only shows that the patches still apply. Whether the result compiles is
 # for the real build to tell.
 on:
   schedule:
-    # Scheduled runs can be late or dropped (see build.yml); four slots a day
-    # leave enough margin.
+    # A fallback only: GitHub hardly ever fires scheduled runs for this
+    # repository, so relay.yml starts this workflow four times a day.
     - cron: "47 */6 * * *"
   push:
     branches: [main]

@@ -2,13 +2,13 @@ name: Build CrossDesk 5K
 
 on:
   schedule:
-    # Every hour. Builds only when upstream has a release not built yet;
-    # otherwise the run ends after the check job, in a few seconds.
+    # A fallback only. GitHub hardly ever fires scheduled runs for this
+    # repository (one of the first 17 slots, and none of the hourly ones), so
+    # relay.yml starts this workflow about once an hour instead. When a
+    # scheduled run does happen, it restarts the relay if it has stopped.
     #
-    # GitHub delays scheduled runs under load and sometimes drops them. With
-    # two slots a day, two of the first four never ran and one started two
-    # hours late, so a new upstream release waited most of a day. Hourly
-    # slots make one late or lost run cost an hour instead of twelve.
+    # A run builds only when upstream has a release not built yet; otherwise
+    # it ends after the check job, in a few seconds.
     - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
@@ -68,9 +68,9 @@ jobs:
     name: Check upstream release
     runs-on: ubuntu-latest
     permissions:
-      # `actions: write` is only for "Keep the schedule alive" below. That step
+      # `actions: write` is only for the two "Keep ... alive" steps below. They
       # may fail without failing the job, so losing this permission would go
-      # unnoticed until GitHub pauses the schedule.
+      # unnoticed until GitHub pauses the schedule or the relay stays stopped.
       actions: write
       contents: read
     outputs:
@@ -90,6 +90,19 @@ jobs:
         # activity. Re-enabling the workflow resets that timer.
         continue-on-error: true
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - name: Keep the hourly relay alive
+        # relay.yml starts this workflow about once an hour and then starts
+        # itself again. If that chain has stopped, any run of this workflow,
+        # whoever started it, starts it again.
+        continue-on-error: true
+        run: |
+          alive=$(gh run list -R "$GITHUB_REPOSITORY" --workflow relay.yml --limit 20 \
+            --json status --jq '[.[] | select(.status != "completed")] | length')
+          echo "Relay runs alive: $alive"
+          if [[ "$alive" == "0" ]]; then
+            gh workflow run relay.yml -R "$GITHUB_REPOSITORY" --ref main
+          fi
 
       - name: Check update channel settings
         id: channel
