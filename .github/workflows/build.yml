@@ -208,6 +208,9 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 180
+    outputs:
+      # Optional patch sets this installer was built without, comma-separated.
+      skipped: ${{ steps.patch.outputs.skipped }}
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
       VERSION_NUM: ${{ needs.check.outputs.tag }}
@@ -237,9 +240,12 @@ jobs:
           persist-credentials: false
 
       - name: Apply 5K patch
+        id: patch
         run: |
           ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
-          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST"
+          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST" -Platform windows -ReportPath "$env:RUNNER_TEMP/skipped.txt"
+          $skipped = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/skipped.txt" | Where-Object { $_ }) -join ','
+          "skipped=$skipped" >> $env:GITHUB_OUTPUT
           git -C deps/submodules/minirtc --no-pager diff
           git --no-pager diff -- apps
 
@@ -334,6 +340,9 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 180
+    outputs:
+      # Optional patch sets this installer was built without, comma-separated.
+      skipped: ${{ steps.patch.outputs.skipped }}
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
       VERSION_NUM: ${{ needs.check.outputs.tag }}
@@ -374,10 +383,13 @@ jobs:
           persist-credentials: false
 
       - name: Apply 5K patch
+        id: patch
         shell: pwsh
         run: |
           ./_5k/patch-5k.ps1 -MiniRtcDir deps/submodules/minirtc
-          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST"
+          ./_5k/patch-app.ps1 -SourceDir . -UpdateHost "$env:UPDATE_HOST" -Platform macos -ReportPath "$env:RUNNER_TEMP/skipped.txt"
+          $skipped = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/skipped.txt" | Where-Object { $_ }) -join ','
+          "skipped=$skipped" >> $env:GITHUB_OUTPUT
           git -C deps/submodules/minirtc --no-pager diff
           git --no-pager diff -- apps
 
@@ -463,7 +475,8 @@ jobs:
     if: always() && needs.check.outputs.build == 'true' && inputs.dry_run != true
     runs-on: ubuntu-latest
     permissions:
-      # The only job that writes: it creates the release and uploads to it.
+      # The only job that writes to releases: it creates the release and
+      # uploads to it.
       # It checks upstream out to quote the diff, but runs none of its code.
       contents: write
     env:
@@ -543,6 +556,76 @@ jobs:
             gh release create "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" \
               --title "CrossDesk ${UPSTREAM_TAG} (5K)" --notes-file notes.md --latest
           fi
+
+  missing-patches:
+    name: Report installers published without a patch
+    # patch-app.ps1 skips an optional set that no longer fits upstream, and the
+    # installer is published without it. That fails nothing and mails nobody,
+    # so there is one issue per platform: opened when its installer was built
+    # without a set, closed when it has been built with all of them. An
+    # installer this run did not build is left as it is.
+    #
+    # A job of its own, so that trouble with issues cannot hold back the
+    # update channel, and still shows as a failed run.
+    needs: [check, build-windows, build-macos, release]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      README_URL: ${{ github.server_url }}/${{ github.repository }}#补丁内容
+      WINDOWS_RESULT: ${{ needs.build-windows.result }}
+      WINDOWS_SKIPPED: ${{ needs.build-windows.outputs.skipped }}
+      MACOS_RESULT: ${{ needs.build-macos.result }}
+      MACOS_SKIPPED: ${{ needs.build-macos.outputs.skipped }}
+    steps:
+      - name: Open or close the issues
+        run: |
+          set -uo pipefail
+          # report <name in the title> <value of the "only" input> <job result> <skipped sets>
+          report() {
+            local name="$1" only="$2" result="$3" skipped="$4" title number body
+            if [[ "$result" != success ]]; then
+              echo "${name}: not built by this run, nothing to report."
+              return 0
+            fi
+            # Set names are plain words; anything else is not shown as it is.
+            if [[ ! "$skipped" =~ ^[A-Za-z0-9_,-]*$ ]]; then skipped="（名称读不出来，见构建日志）"; fi
+            title="已发布的 ${name} 安装包缺少补丁"
+            number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title \
+              --jq "[.[] | select(.title == \"$title\")][0].number // empty") || return 1
+            echo "${name}: built without '${skipped}', open issue: ${number:-none}"
+            if [[ -z "$skipped" ]]; then
+              if [[ -n "$number" ]]; then
+                gh issue close "$number" -R "$GITHUB_REPOSITORY" \
+                  --comment "已恢复正常：${UPSTREAM_TAG} 的 ${name} 安装包已经带齐补丁发布。${RUN_URL}" || return 1
+              fi
+              return 0
+            fi
+            if [[ -n "$number" ]]; then
+              gh issue comment "$number" -R "$GITHUB_REPOSITORY" \
+                --body "${UPSTREAM_TAG} 的 ${name} 安装包发布时仍然缺少补丁：${skipped}。${RUN_URL}" || return 1
+              return 0
+            fi
+            body=$(printf '%s\n' \
+              "${UPSTREAM_TAG} 的 ${name} 安装包已经发布，但下面的补丁没有打上：${skipped}" \
+              "" \
+              "原因是上游改了这组补丁要修改的代码。安装包可以正常使用，只是缺少这组改动。各组补丁的作用见 README 的「补丁内容」：${README_URL}" \
+              "" \
+              "这次构建：${RUN_URL}" \
+              "" \
+              "修复办法：更新 patch-app.ps1 里对应的那组改动，然后在 Actions 页面手动运行 Build CrossDesk 5K，版本号填 ${UPSTREAM_TAG}，勾选 force，平台选 ${only}。已经装上这一版的机器不会再收到更新提示，需要手动安装重建后的安装包，或者等下一个版本。" \
+              "" \
+              "带齐补丁的 ${name} 安装包发布后，这个问题会自动关闭。")
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
+          }
+          status=0
+          report Windows windows "$WINDOWS_RESULT" "$WINDOWS_SKIPPED" || status=1
+          report macOS macos "$MACOS_RESULT" "$MACOS_SKIPPED" || status=1
+          exit $status
 
   update-site:
     name: Publish update channel

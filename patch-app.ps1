@@ -3,7 +3,8 @@
 #   hidpi    Headless Macs. The virtual display CrossDesk creates when no
 #            monitor is attached becomes HiDPI (Retina) and reaches 5120x2880.
 #            Optional: if upstream rewrites that code the set is skipped with a
-#            warning and the build goes on with upstream's display.
+#            warning and the build goes on with upstream's display. The build
+#            workflow then opens an issue about the macOS installer.
 #
 #   channel  Only with -UpdateHost. The app looks for updates on, and downloads
 #            installers from, this repository's own host instead of upstream's.
@@ -21,12 +22,18 @@ param(
   # Host that serves version.json and the installers, e.g. update.example.com.
   [string]$UpdateHost = "",
   # Receives the names of the optional sets that were skipped, one per line.
-  [string]$ReportPath = ""
+  [string]$ReportPath = "",
+  # The installer being built. With it, the report lists only the skipped sets
+  # that change this platform's installer; without it, every skipped set.
+  [ValidateSet("", "windows", "macos")]
+  [string]$Platform = ""
 )
 
 $ErrorActionPreference = "Stop"
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+# Skipped sets: the ones to report, and all of them.
 $skipped = New-Object System.Collections.Generic.List[string]
+$skippedAll = New-Object System.Collections.Generic.List[string]
 
 function Invoke-EditSet {
   param(
@@ -34,7 +41,9 @@ function Invoke-EditSet {
     # Each edit: RelPath and Pattern, then either Require = $true (the pattern
     # only has to be there) or Replacement and DonePattern.
     [Parameter(Mandatory = $true)][hashtable[]]$Edits,
-    [switch]$Optional
+    [switch]$Optional,
+    # The platforms whose installers the set changes; none given means all.
+    [string[]]$Platforms = @()
   )
 
   $texts = @{}
@@ -69,7 +78,12 @@ function Invoke-EditSet {
       # GitHub Actions shows this as an annotation on the run.
       Write-Host "::warning::patch-app.ps1 skipped '$Name': upstream changed the code it edits."
       Write-Warning ("skipped '$Name':" + [Environment]::NewLine + $details)
-      $skipped.Add($Name)
+      $skippedAll.Add($Name)
+      if ($Platform -eq "" -or $Platforms.Count -eq 0 -or $Platforms -contains $Platform) {
+        $skipped.Add($Name)
+      } else {
+        Write-Host "not reported: '$Name' changes nothing in the $Platform installer."
+      }
       return
     }
     throw ("Cannot apply '$Name'. Upstream changed this code; update patch-app.ps1." +
@@ -89,7 +103,7 @@ function Invoke-EditSet {
 # 1920x1080 is backed by 3840x2160 pixels and 2560x1440 by 5120x2880. The
 # privacy screen (serial 2) is created by the same function and stays 1x.
 $headless = "apps/desktop/src/platform/macos/virtual_display/headless_display.mm"
-Invoke-EditSet -Optional -Name "hidpi" -Edits @(
+Invoke-EditSet -Optional -Name "hidpi" -Platforms macos -Edits @(
   # The HiDPI edit below relies on two things: the function's parameter is
   # called serial, and the headless display is number 1 (the privacy screen is
   # 2). Up to v1.7.10 the 1 was the parameter's default value; since v1.7.11 it
@@ -184,8 +198,8 @@ if ($UpdateHost -ne "") {
 if ($ReportPath -ne "") {
   [System.IO.File]::WriteAllLines($ReportPath, $skipped, $utf8NoBom)
 }
-if ($skipped.Count -gt 0) {
-  Write-Host "App patches applied, except: $($skipped -join ', ')."
+if ($skippedAll.Count -gt 0) {
+  Write-Host "App patches applied, except: $($skippedAll -join ', ')."
 } else {
   Write-Host "App patches applied."
 }
