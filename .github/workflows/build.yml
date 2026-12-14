@@ -40,6 +40,11 @@ on:
         required: false
         type: boolean
         default: false
+      republish:
+        description: "Rebuild both platforms as a new update: the version gets a fourth number (v1.7.11 becomes v1.7.11.1), so machines that already installed this release are offered the rebuild."
+        required: false
+        type: boolean
+        default: false
 
 # Read-only by default. The build jobs run upstream's build scripts, its
 # composite action and third-party packages, so their token must not be able
@@ -75,6 +80,9 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      # The version the installers carry; see "Resolve upstream release".
+      app: ${{ steps.resolve.outputs.app }}
+      rebuild: ${{ steps.resolve.outputs.rebuild }}
       build: ${{ steps.resolve.outputs.build }}
       windows: ${{ steps.resolve.outputs.windows }}
       macos: ${{ steps.resolve.outputs.macos }}
@@ -128,9 +136,12 @@ jobs:
         id: resolve
         env:
           INPUT_TAG: ${{ inputs.upstream_tag }}
-          # A dry run always builds: its point is to compile the patches.
-          FORCE: ${{ inputs.force || inputs.dry_run }}
+          # A dry run always builds: its point is to compile the patches. So
+          # does a republished release.
+          FORCE: ${{ inputs.force || inputs.dry_run || inputs.republish }}
           ONLY: ${{ inputs.only }}
+          REPUBLISH: ${{ inputs.republish }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
         run: |
           set -euo pipefail
           tag="${INPUT_TAG:-}"
@@ -145,17 +156,64 @@ jobs:
             exit 1
           fi
 
+          # The version the installers carry: upstream's tag, or, for a
+          # republished build, the tag with a fourth number (v1.7.11-20261214
+          # becomes v1.7.11.1-20261214). The app offers an update only for a
+          # higher version, so a rebuild needs that number to reach machines
+          # that already installed the release. Later builds of the same
+          # upstream version keep the number, or they would look older than
+          # the rebuild: upstream's v1.7.11-1-... is built as v1.7.11.1-1-...
+          base=$(sed -E 's/^v([0-9]+(\.[0-9]+)*).*$/\1/' <<<"$tag")
+          rest="${tag#v"$base"}"
+          carried=0
+          if [[ "${CHANNEL:-false}" == "true" ]]; then
+            published=""
+            if json=$(curl -fsSL --max-time 30 --retry 3 "https://${UPDATE_HOST}/version.json"); then
+              published=$(jq -r '.latest_version // .version // empty' <<<"$json" 2>/dev/null || true)
+            elif [[ "${REPUBLISH:-false}" == "true" ]]; then
+              echo "::error::Cannot read https://${UPDATE_HOST}/version.json, so the number of this rebuild is unknown."
+              exit 1
+            else
+              echo "::warning::Cannot read https://${UPDATE_HOST}/version.json; assuming no rebuild of ${tag} is published."
+            fi
+            published_base="${published#v}"
+            published_base="${published_base%%-*}"
+            if [[ "$published_base" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ && "${BASH_REMATCH[1]}" == "$base" ]]; then
+              carried="${BASH_REMATCH[2]}"
+            fi
+          fi
+          rebuild=$carried
+          if [[ "${REPUBLISH:-false}" == "true" ]]; then
+            if [[ "${CHANNEL:-false}" != "true" ]]; then
+              echo "::error::republish needs the update channel: set CROSSDESK_5K_UPDATE_HOST and CROSSDESK_UPDATE_PUBLIC_KEY."
+              exit 1
+            fi
+            if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::republish adds a fourth number to a version of three; upstream's ${tag} is not one."
+              exit 1
+            fi
+            if [[ "${ONLY:-all}" != "all" ]]; then
+              # The update channel moves only when both installers carry the
+              # new version.
+              echo "::error::republish rebuilds both platforms; leave the platform limit at 'all'."
+              exit 1
+            fi
+            rebuild=$((carried + 1))
+          fi
+          app="$tag"
+          if (( rebuild > 0 )); then app="v${base}.${rebuild}${rest}"; fi
+
           # A platform is rebuilt only while its installer is missing from
-          # this repository's release for that upstream version.
+          # this repository's release for that version.
           assets=""
           if [[ "${FORCE:-false}" != "true" ]]; then
-            assets=$(gh release view "${tag}-5k" -R "$GITHUB_REPOSITORY" \
+            assets=$(gh release view "${app}-5k" -R "$GITHUB_REPOSITORY" \
               --json assets --jq '.assets[].name' 2>/dev/null || true)
           fi
           need() { if grep -qxF -- "$1" <<<"$assets"; then echo false; else echo true; fi; }
-          windows=$(need "crossdesk-win-x64-${tag}-5k.exe")
+          windows=$(need "crossdesk-win-x64-${app}-5k.exe")
           # macOS is built for Apple silicon only.
-          macos=$(need "crossdesk-macos-arm64-${tag}-5k.pkg")
+          macos=$(need "crossdesk-macos-arm64-${app}-5k.pkg")
           # A manual run can be limited to one platform, e.g. to rebuild only
           # the macOS installer with `force`.
           case "${ONLY:-all}" in
@@ -167,11 +225,13 @@ jobs:
 
           {
             echo "tag=$tag"
+            echo "app=$app"
+            echo "rebuild=$rebuild"
             echo "build=$build"
             echo "windows=$windows"
             echo "macos=$macos"
           } >> "$GITHUB_OUTPUT"
-          echo "Upstream release: $tag — build windows: $windows, macos: $macos" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Upstream release: $tag, version $app — build windows: $windows, macos: $macos" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Read upstream CI settings
         id: upstream
@@ -213,7 +273,8 @@ jobs:
       skipped: ${{ steps.patch.outputs.skipped }}
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
-      VERSION_NUM: ${{ needs.check.outputs.tag }}
+      # The installers carry the version, not necessarily upstream's tag.
+      VERSION_NUM: ${{ needs.check.outputs.app }}
       AMD_AMF_SDK_DIR: ${{ github.workspace }}/build/amf-sdk
       XMAKE_GLOBALDIR: D:\xmake_global
     steps:
@@ -345,7 +406,8 @@ jobs:
       skipped: ${{ steps.patch.outputs.skipped }}
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
-      VERSION_NUM: ${{ needs.check.outputs.tag }}
+      # The installers carry the version, not necessarily upstream's tag.
+      VERSION_NUM: ${{ needs.check.outputs.app }}
       XCODE_VERSION: ${{ needs.check.outputs.xcode }}
       EXPECTED_MACOS_SDK: ${{ needs.check.outputs.mac_sdk }}
       MACOSX_DEPLOYMENT_TARGET: ${{ needs.check.outputs.mac_minver }}
@@ -481,6 +543,8 @@ jobs:
       contents: write
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      APP_VERSION: ${{ needs.check.outputs.app }}
+      REBUILD: ${{ needs.check.outputs.rebuild }}
     steps:
       - name: Download installers
         uses: actions/download-artifact@v8
@@ -522,6 +586,10 @@ jobs:
           {
             echo "CrossDesk ${UPSTREAM_TAG} with the encode ceiling raised from 3840x2160 to 5120x2880."
             echo
+            if (( REBUILD > 0 )); then
+              echo "This is ${APP_VERSION}: build ${REBUILD} of upstream ${UPSTREAM_TAG} with changed patches, published again so that machines which installed ${UPSTREAM_TAG} are offered it. Upstream's code is unchanged."
+              echo
+            fi
             echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/$(git -C upstream rev-parse HEAD)"
             echo "- MiniRTC: https://github.com/kunkundi/minirtc/tree/$(git -C upstream/deps/submodules/minirtc rev-parse HEAD)"
             echo
@@ -548,13 +616,13 @@ jobs:
             fi
           } > notes.md
 
-          tag="${UPSTREAM_TAG}-5k"
+          tag="${APP_VERSION}-5k"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
             gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file notes.md
           else
             gh release create "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" \
-              --title "CrossDesk ${UPSTREAM_TAG} (5K)" --notes-file notes.md --latest
+              --title "CrossDesk ${APP_VERSION} (5K)" --notes-file notes.md --latest
           fi
 
   missing-patches:
@@ -575,6 +643,7 @@ jobs:
       issues: write
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      APP_VERSION: ${{ needs.check.outputs.app }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       README_URL: ${{ github.server_url }}/${{ github.repository }}#补丁内容
       WINDOWS_RESULT: ${{ needs.build-windows.result }}
@@ -585,9 +654,9 @@ jobs:
       - name: Open or close the issues
         run: |
           set -uo pipefail
-          # report <name in the title> <value of the "only" input> <job result> <skipped sets>
+          # report <name in the title> <job result> <skipped sets>
           report() {
-            local name="$1" only="$2" result="$3" skipped="$4" title number body
+            local name="$1" result="$2" skipped="$3" title number body
             if [[ "$result" != success ]]; then
               echo "${name}: not built by this run, nothing to report."
               return 0
@@ -601,30 +670,30 @@ jobs:
             if [[ -z "$skipped" ]]; then
               if [[ -n "$number" ]]; then
                 gh issue close "$number" -R "$GITHUB_REPOSITORY" \
-                  --comment "已恢复正常：${UPSTREAM_TAG} 的 ${name} 安装包已经带齐补丁发布。${RUN_URL}" || return 1
+                  --comment "已恢复正常：${APP_VERSION} 的 ${name} 安装包已经带齐补丁发布。${RUN_URL}" || return 1
               fi
               return 0
             fi
             if [[ -n "$number" ]]; then
               gh issue comment "$number" -R "$GITHUB_REPOSITORY" \
-                --body "${UPSTREAM_TAG} 的 ${name} 安装包发布时仍然缺少补丁：${skipped}。${RUN_URL}" || return 1
+                --body "${APP_VERSION} 的 ${name} 安装包发布时仍然缺少补丁：${skipped}。${RUN_URL}" || return 1
               return 0
             fi
             body=$(printf '%s\n' \
-              "${UPSTREAM_TAG} 的 ${name} 安装包已经发布，但下面的补丁没有打上：${skipped}" \
+              "${APP_VERSION} 的 ${name} 安装包已经发布，但下面的补丁没有打上：${skipped}" \
               "" \
               "原因是上游改了这组补丁要修改的代码。安装包可以正常使用，只是缺少这组改动。各组补丁的作用见 README 的「补丁内容」：${README_URL}" \
               "" \
               "这次构建：${RUN_URL}" \
               "" \
-              "修复办法：更新 patch-app.ps1 里对应的那组改动，然后在 Actions 页面手动运行 Build CrossDesk 5K，版本号填 ${UPSTREAM_TAG}，勾选 force，平台选 ${only}。已经装上这一版的机器不会再收到更新提示，需要手动安装重建后的安装包，或者等下一个版本。" \
+              "修复办法：更新 patch-app.ps1 里对应的那组改动，然后在 Actions 页面手动运行 Build CrossDesk 5K，版本号填 ${UPSTREAM_TAG}，勾选 republish。两个平台都会重建，版本号末尾加一位（例如 v1.7.11 变成 v1.7.11.1），已经装上这一版的机器也会收到更新提示。" \
               "" \
               "带齐补丁的 ${name} 安装包发布后，这个问题会自动关闭。")
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
           }
           status=0
-          report Windows windows "$WINDOWS_RESULT" "$WINDOWS_SKIPPED" || status=1
-          report macOS macos "$MACOS_RESULT" "$MACOS_SKIPPED" || status=1
+          report Windows "$WINDOWS_RESULT" "$WINDOWS_SKIPPED" || status=1
+          report macOS "$MACOS_RESULT" "$MACOS_SKIPPED" || status=1
           exit $status
 
   update-site:
@@ -647,6 +716,8 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     env:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      APP_VERSION: ${{ needs.check.outputs.app }}
+      REBUILD: ${{ needs.check.outputs.rebuild }}
     steps:
       - name: Checkout 5K scripts
         uses: actions/checkout@v5
@@ -658,26 +729,33 @@ jobs:
         id: collect
         run: |
           set -euo pipefail
-          tag="${UPSTREAM_TAG}"
-          win="crossdesk-win-x64-${tag}-5k.exe"
-          mac="crossdesk-macos-arm64-${tag}-5k.pkg"
+          app="${APP_VERSION}"
+          win="crossdesk-win-x64-${app}-5k.exe"
+          mac="crossdesk-macos-arm64-${app}-5k.pkg"
           mkdir -p dl site
-          gh release download "${tag}-5k" -R "$GITHUB_REPOSITORY" -D dl -p "$win" -p "$mac" || true
+          gh release download "${app}-5k" -R "$GITHUB_REPOSITORY" -D dl -p "$win" -p "$mac" || true
           if [[ ! -f "dl/$win" || ! -f "dl/$mac" ]]; then
             # The app expects every platform at the manifest's version, so the
             # channel only moves once a release has both installers.
-            echo "::notice::The update channel stays as it is until ${tag}-5k has both installers."
+            echo "::notice::The update channel stays as it is until ${app}-5k has both installers."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The app asks for upstream's file names.
-          mv "dl/$win" "site/crossdesk-win-x64-${tag}.exe"
-          mv "dl/$mac" "site/crossdesk-macos-arm64-${tag}.pkg"
+          # The app asks for upstream's file names, for the version it is offered.
+          mv "dl/$win" "site/crossdesk-win-x64-${app}.exe"
+          mv "dl/$mac" "site/crossdesk-macos-arm64-${app}.pkg"
 
           # What is published now, so an older release never replaces a newer one.
           curl -fsSL --max-time 30 "https://${UPDATE_HOST}/version.json" -o current.json || rm -f current.json
-          # The update dialog shows upstream's notes for the release.
-          gh api "repos/${UPSTREAM_REPO}/releases/tags/${tag}" --jq '.body // ""' > notes.md || : > notes.md
+          # The update dialog shows upstream's notes for the release, after a
+          # line about the rebuild when there is one.
+          : > notes.md
+          if (( REBUILD > 0 )); then
+            printf '%s\n\n' \
+              "**5K 版重新构建 ${app}**：上游代码与 ${UPSTREAM_TAG} 相同，只更新了 5K 版自己的补丁。改动见 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${app}-5k" \
+              "**5K rebuild ${app}**: upstream's code is the same as ${UPSTREAM_TAG}; only the 5K patches changed." >> notes.md
+          fi
+          gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body // ""' >> notes.md || true
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Write the signed manifest
@@ -689,8 +767,8 @@ jobs:
         run: |
           set -euo pipefail
           code=0
-          node _5k/make-update-manifest.mjs --tag "$UPSTREAM_TAG" --host "$UPDATE_HOST" --site site \
-            --name "CrossDesk ${UPSTREAM_TAG} (5K)" --notes notes.md --current current.json || code=$?
+          node _5k/make-update-manifest.mjs --tag "$APP_VERSION" --host "$UPDATE_HOST" --site site \
+            --name "CrossDesk ${APP_VERSION} (5K)" --notes notes.md --current current.json || code=$?
           if (( code == 3 )); then
             echo "::notice::A newer release is already on the update channel; it stays as it is."
             echo "ready=false" >> "$GITHUB_OUTPUT"
