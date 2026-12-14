@@ -370,6 +370,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
 
+      - name: Check the update channel built into the app
+        # The installer would install fine without our key or host, and then
+        # never update. Stop here instead.
+        if: needs.check.outputs.channel == 'true'
+        shell: bash
+        run: bash ./_5k/check-update-binaries.sh build "$UPDATE_HOST" "$CROSSDESK_UPDATE_PUBLIC_KEY"
+
       - name: Collect installer
         id: pkg
         run: |
@@ -496,6 +503,8 @@ jobs:
           fi
 
       - name: Verify packaged app
+        env:
+          CHANNEL: ${{ needs.check.outputs.channel }}
         run: |
           PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
           VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdesk-macos-pkg.XXXXXX")"
@@ -513,6 +522,12 @@ jobs:
           # With the fixed certificate configured, an app signed any other way
           # must not be published.
           bash ./_5k/mac-verify-signature.sh "${APP_PATH}"
+
+          # The app would install fine without our key or host, and then never
+          # update. Stop here instead.
+          if [[ "${CHANNEL}" == "true" ]]; then
+            bash ./_5k/check-update-binaries.sh "${APP_PATH}/Contents/MacOS" "${UPDATE_HOST}" "${CROSSDESK_UPDATE_PUBLIC_KEY}"
+          fi
 
       - name: Collect installer
         id: pkg

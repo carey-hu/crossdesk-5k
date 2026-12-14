@@ -8,6 +8,10 @@ name: Check patches against upstream
 #
 # It only shows that the patches still apply. Whether the result compiles is
 # for the real build to tell.
+#
+# It also compares this repository's update manifest with the one upstream's
+# own generator writes. If upstream changes that format, the next release of
+# the app could install from this channel once and then never update again.
 on:
   schedule:
     # A fallback only: GitHub hardly ever fires scheduled runs for this
@@ -18,6 +22,8 @@ on:
     paths:
       - patch-5k.ps1
       - patch-app.ps1
+      - make-update-manifest.mjs
+      - check-update-format.sh
       - .github/workflows/canary.yml
   workflow_dispatch:
 
@@ -77,3 +83,24 @@ jobs:
             Write-Host "::error::Optional patches no longer apply: $($skipped -join ', ')."
             exit 1
           }
+
+  update-format:
+    name: Update manifest matches upstream's
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: kunkundi/crossdesk
+          path: upstream
+          persist-credentials: false
+
+      - name: Checkout 5K scripts
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Compare with upstream's generator
+        run: bash _5k/check-update-format.sh upstream _5k

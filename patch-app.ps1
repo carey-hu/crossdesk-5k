@@ -165,7 +165,17 @@ $connectionRuntime = "apps/desktop/src/gui/runtime/connection_runtime.cpp"
 $serverSwitch = "apps/desktop/src/gui/runtime/server_switch.cpp"
 $guiApplication = "apps/desktop/src/gui/application/gui_application.cpp"
 $mainWindow = "apps/desktop/src/gui/ui/main_window.slint"
+$lanRuntime = "apps/desktop/src/gui/runtime/lan_runtime.cpp"
 Invoke-EditSet -Optional -Name "ipswitch" -Edits @(
+  # What makes this safe, checked before anything is changed. If upstream
+  # changes either, the set is skipped and upstream's lock stays.
+  # 1. Closing the ID connection, the first thing a server change does,
+  #    leaves the "lan/" sessions alone.
+  @{ RelPath = $connectionRuntime; Require = $true
+     Pattern = 'if\s*\(id\.rfind\("lan/",\s*0\)\s*!=\s*0\)\s*controllers\.push_back\(id\);' }
+  # 2. Applying the settings after a change keeps a running IP listener.
+  @{ RelPath = $lanRuntime; Require = $true
+     Pattern = 'void\s+GuiRuntime::InitializeLan\(\)\s*\{\s*if\s*\(stopping_\s*\|\|\s*lan_\s*\|\|' }
   # HasActiveSession(false): the same check without IP direct sessions.
   @{ RelPath = $runtimeHeader
      Pattern = '(\r?\n[ \t]*)bool\s+HasActiveSession\(\)\s*;'
