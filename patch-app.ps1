@@ -6,6 +6,11 @@
 #            warning and the build goes on with upstream's display. The build
 #            workflow then opens an issue about the macOS installer.
 #
+#   ipswitch Someone connected over IP direct can change the signalling server
+#            and confirm the previous ID after an upgrade; upstream refuses
+#            both during any session. Optional, like hidpi, for both
+#            installers.
+#
 #   channel  Only with -UpdateHost. The app looks for updates on, and downloads
 #            installers from, this repository's own host instead of upstream's.
 #            Upstream's two update hosts are replaced wherever the app names
@@ -136,6 +141,70 @@ Invoke-EditSet -Optional -Name "hidpi" -Platforms macos -Edits @(
        '${3}settings.hiDPI = NO;${2}' +
        '${3}return [screen applySettings:settings] ? screen : nil;')
      DonePattern = 'settings\.hiDPI\s*=\s*NO;\s*\r?\n\s*return\s+\[screen applySettings:settings\]' }
+)
+
+# --- ipswitch ----------------------------------------------------------------
+# Upstream refuses to change the signalling server, or to confirm a previous
+# ID after an upgrade, while any session is open, an IP direct one included.
+# Someone reaching an unattended machine over IP direct, because its ID is not
+# online, therefore cannot bring the ID back.
+#
+# An IP direct session does not depend on the signalling server: upstream's
+# own teardown of the ID connection already skips "lan/" sessions and leaves
+# the IP listener running. So these edits leave IP direct sessions out of the
+# check that guards a server change and out of the lock on the server menu.
+# ID sessions, and sessions this machine controls, still block a change. If
+# the change fails, upstream keeps the previous server, as before.
+#
+# The other settings locked during a session stay locked: codec, autostart,
+# the background service and the file path act on the open session or on the
+# process that carries it, and the proxy and relay options would be saved but
+# not applied until the next reconnect.
+$runtimeHeader = "apps/desktop/src/gui/runtime/gui_runtime.h"
+$connectionRuntime = "apps/desktop/src/gui/runtime/connection_runtime.cpp"
+$serverSwitch = "apps/desktop/src/gui/runtime/server_switch.cpp"
+$guiApplication = "apps/desktop/src/gui/application/gui_application.cpp"
+$mainWindow = "apps/desktop/src/gui/ui/main_window.slint"
+Invoke-EditSet -Optional -Name "ipswitch" -Edits @(
+  # HasActiveSession(false): the same check without IP direct sessions.
+  @{ RelPath = $runtimeHeader
+     Pattern = '(\r?\n[ \t]*)bool\s+HasActiveSession\(\)\s*;'
+     Replacement = '${1}bool HasActiveSession(bool include_lan = true);'
+     DonePattern = 'bool HasActiveSession\(bool include_lan = true\);' }
+  # The listener and the "lan/" entries are the IP direct sessions this
+  # machine hosts. Everything else in the function stays as upstream has it.
+  @{ RelPath = $connectionRuntime
+     Pattern = ('(?s)bool\s+GuiRuntime::HasActiveSession\(\)\s*\{' +
+       '(?<a>(?:(?!\n\}).)*?)if\s*\(lan_\s*&&\s*!lan_->Quiescent\(\)\)\s*return\s+true;' +
+       '(?<b>(?:(?!\n\}).)*?)\[\]\(const\s+auto&\s+entry\)\s*\{(?<nl>\r?\n)(?<ind>[ \t]*)' +
+       'return\s+entry\.second\s*==\s*MiniRtcConnectionConnecting\s*\|\|')
+     Replacement = ('bool GuiRuntime::HasActiveSession(bool include_lan) {' +
+       '${a}if (include_lan && lan_ && !lan_->Quiescent()) return true;' +
+       '${b}[include_lan](const auto& entry) {${nl}${ind}' +
+       'if (!include_lan && entry.first.starts_with("lan/")) return false;${nl}${ind}' +
+       'return entry.second == MiniRtcConnectionConnecting ||')
+     DonePattern = 'bool GuiRuntime::HasActiveSession\(bool include_lan\)' }
+  # The check behind a server change, the previous-ID confirmation and saving
+  # a new server in the settings, on macOS and in the Windows background host.
+  @{ RelPath = $serverSwitch
+     Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*)HasActiveSession\(\)'
+     Replacement = '${1}HasActiveSession(false)'
+     DonePattern = 'ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*HasActiveSession\(false\)' }
+  # The server menu gets a lock of its own.
+  @{ RelPath = $guiApplication
+     Pattern = '(?<ind>[ \t]*)main->set_settings_session_active\(HasActiveSession\(\)\s*\|\|\s*server_switching_\);(?<nl>\r?\n)'
+     Replacement = ('${ind}main->set_settings_session_active(HasActiveSession() || server_switching_);${nl}' +
+       '${ind}// 5K build: an IP direct session does not lock the signalling server.${nl}' +
+       '${ind}main->set_settings_id_session_active(HasActiveSession(false) || server_switching_);${nl}')
+     DonePattern = 'set_settings_id_session_active\(' }
+  @{ RelPath = $mainWindow
+     Pattern = '(?<ind>[ \t]*)in\s+property\s+<bool>\s+settings-session-active:\s*false;(?<nl>\r?\n)'
+     Replacement = '${ind}in property <bool> settings-session-active: false;${nl}${ind}in property <bool> settings-id-session-active: false;${nl}'
+     DonePattern = 'in property <bool> settings-id-session-active: false;' }
+  @{ RelPath = $mainWindow
+     Pattern = '(model:\s*root\.server-options;\s*current-index\s*<=>\s*root\.server-index;\s*enabled:\s*!root\.)settings-session-active(\s*&&\s*!root\.ip-only-draft;)'
+     Replacement = '${1}settings-id-session-active${2}'
+     DonePattern = 'root\.server-index;\s*enabled:\s*!root\.settings-id-session-active' }
 )
 
 # --- channel -----------------------------------------------------------------
