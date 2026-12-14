@@ -90,9 +90,14 @@ function Invoke-EditSet {
 # privacy screen (serial 2) is created by the same function and stays 1x.
 $headless = "apps/desktop/src/platform/macos/virtual_display/headless_display.mm"
 Invoke-EditSet -Optional -Name "hidpi" -Edits @(
-  # The HiDPI edit below relies on this parameter name.
+  # The HiDPI edit below relies on two things: the function's parameter is
+  # called serial, and the headless display is number 1 (the privacy screen is
+  # 2). Up to v1.7.10 the 1 was the parameter's default value; since v1.7.11 it
+  # is the constant kHeadlessSerial.
   @{ RelPath = $headless; Require = $true
-     Pattern = 'CDVirtualDisplay\*\s+CreateDisplay\(unsigned\s+serial\s*=\s*1\)' }
+     Pattern = 'CDVirtualDisplay\*\s+CreateDisplay\(\s*(?:[\w:]+\s+)+serial\s*(?:=\s*1u?\s*)?\)' }
+  @{ RelPath = $headless; Require = $true
+     Pattern = 'CreateDisplay\(\s*(?:[\w:]+\s+)+serial\s*=\s*1u?\s*\)|\bkHeadlessSerial\s*=\s*1u?\s*;' }
   # Pixel limit: 5120 wide, and 5120 * 9 / 16 = 2880 high.
   @{ RelPath = $headless
      Pattern = '(constexpr\s+uint32_t\s+kMaxDisplayWidth\s*=\s*)3840(\s*;)'
