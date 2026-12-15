@@ -83,6 +83,9 @@ jobs:
       # The version the installers carry; see "Resolve upstream release".
       app: ${{ steps.resolve.outputs.app }}
       rebuild: ${{ steps.resolve.outputs.rebuild }}
+      # true when this run adds the rebuild number (republish), false when it
+      # only keeps the one already published.
+      republished: ${{ steps.resolve.outputs.republished }}
       build: ${{ steps.resolve.outputs.build }}
       windows: ${{ steps.resolve.outputs.windows }}
       macos: ${{ steps.resolve.outputs.macos }}
@@ -183,6 +186,7 @@ jobs:
             fi
           fi
           rebuild=$carried
+          republished=false
           if [[ "${REPUBLISH:-false}" == "true" ]]; then
             if [[ "${CHANNEL:-false}" != "true" ]]; then
               echo "::error::republish needs the update channel: set CROSSDESK_5K_UPDATE_HOST and CROSSDESK_UPDATE_PUBLIC_KEY."
@@ -199,6 +203,7 @@ jobs:
               exit 1
             fi
             rebuild=$((carried + 1))
+            republished=true
           fi
           app="$tag"
           if (( rebuild > 0 )); then app="v${base}.${rebuild}${rest}"; fi
@@ -227,6 +232,7 @@ jobs:
             echo "tag=$tag"
             echo "app=$app"
             echo "rebuild=$rebuild"
+            echo "republished=$republished"
             echo "build=$build"
             echo "windows=$windows"
             echo "macos=$macos"
@@ -560,6 +566,7 @@ jobs:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
       APP_VERSION: ${{ needs.check.outputs.app }}
       REBUILD: ${{ needs.check.outputs.rebuild }}
+      REPUBLISHED: ${{ needs.check.outputs.republished }}
     steps:
       - name: Download installers
         uses: actions/download-artifact@v8
@@ -601,8 +608,11 @@ jobs:
           {
             echo "CrossDesk ${UPSTREAM_TAG} with the encode ceiling raised from 3840x2160 to 5120x2880."
             echo
-            if (( REBUILD > 0 )); then
-              echo "This is ${APP_VERSION}: build ${REBUILD} of upstream ${UPSTREAM_TAG} with changed patches, published again so that machines which installed ${UPSTREAM_TAG} are offered it. Upstream's code is unchanged."
+            if [[ "${REPUBLISHED:-false}" == "true" ]]; then
+              echo "This is ${APP_VERSION}: upstream ${UPSTREAM_TAG} built again with changed patches, published so that machines which installed an earlier build of it are offered it. Upstream's code is unchanged."
+              echo
+            elif (( REBUILD > 0 )); then
+              echo "This is ${APP_VERSION}: upstream ${UPSTREAM_TAG}. Its fourth number, ${REBUILD}, is kept from an earlier 5K rebuild of the same version, so that machines which installed that rebuild are offered this release."
               echo
             fi
             echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/$(git -C upstream rev-parse HEAD)"
@@ -701,7 +711,7 @@ jobs:
               "" \
               "这次构建：${RUN_URL}" \
               "" \
-              "修复办法：更新 patch-app.ps1 里对应的那组改动，然后在 Actions 页面手动运行 Build CrossDesk 5K，版本号填 ${UPSTREAM_TAG}，勾选 republish。两个平台都会重建，版本号末尾加一位（例如 v1.7.11 变成 v1.7.11.1），已经装上这一版的机器也会收到更新提示。" \
+              "修复办法：更新 patch-app.ps1 里对应的那组改动，然后在 Actions 页面手动运行 Build CrossDesk 5K，版本号填 ${UPSTREAM_TAG}，勾选 republish。两个平台都会重建，版本号的第四位加一（例如 v1.7.11 变成 v1.7.11.1，v1.7.11.1-2 变成 v1.7.11.2-2），已经装上这一版的机器也会收到更新提示。" \
               "" \
               "带齐补丁的 ${name} 安装包发布后，这个问题会自动关闭。")
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
@@ -733,6 +743,7 @@ jobs:
       UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
       APP_VERSION: ${{ needs.check.outputs.app }}
       REBUILD: ${{ needs.check.outputs.rebuild }}
+      REPUBLISHED: ${{ needs.check.outputs.republished }}
     steps:
       - name: Checkout 5K scripts
         uses: actions/checkout@v5
@@ -763,12 +774,18 @@ jobs:
           # What is published now, so an older release never replaces a newer one.
           curl -fsSL --max-time 30 "https://${UPDATE_HOST}/version.json" -o current.json || rm -f current.json
           # The update dialog shows upstream's notes for the release, after a
-          # line about the rebuild when there is one.
+          # line about the version when it has a rebuild number: a rebuild of
+          # the same upstream code, or a new upstream release that keeps the
+          # number of an earlier rebuild.
           : > notes.md
-          if (( REBUILD > 0 )); then
+          if [[ "${REPUBLISHED:-false}" == "true" ]]; then
             printf '%s\n\n' \
               "**5K 版重新构建 ${app}**：上游代码与 ${UPSTREAM_TAG} 相同，只更新了 5K 版自己的补丁。改动见 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${app}-5k" \
               "**5K rebuild ${app}**: upstream's code is the same as ${UPSTREAM_TAG}; only the 5K patches changed." >> notes.md
+          elif (( REBUILD > 0 )); then
+            printf '%s\n\n' \
+              "**5K 版 ${app}** 对应上游 ${UPSTREAM_TAG}。版本号的第四位沿用之前的 5K 重建版，这样装了重建版的机器也能收到这次更新。" \
+              "**5K build ${app}** is upstream ${UPSTREAM_TAG}. The fourth number is kept from an earlier 5K rebuild, so that machines with that rebuild are offered it." >> notes.md
           fi
           gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body // ""' >> notes.md || true
           echo "ready=true" >> "$GITHUB_OUTPUT"

@@ -163,12 +163,57 @@ Invoke-EditSet -Optional -Name "hidpi" -Platforms macos -Edits @(
 $runtimeHeader = "apps/desktop/src/gui/runtime/gui_runtime.h"
 $connectionRuntime = "apps/desktop/src/gui/runtime/connection_runtime.cpp"
 $serverSwitch = "apps/desktop/src/gui/runtime/server_switch.cpp"
+$appHeader = "apps/desktop/src/gui/application/gui_application.h"
 $guiApplication = "apps/desktop/src/gui/application/gui_application.cpp"
 $mainWindow = "apps/desktop/src/gui/ui/main_window.slint"
 $lanRuntime = "apps/desktop/src/gui/runtime/lan_runtime.cpp"
+
+# ServerBusy() is the check behind a server change, the previous-ID
+# confirmation and saving a new server in the settings, on macOS and in the
+# Windows background host. Up to v1.7.11 it calls HasActiveSession() itself.
+# Since v1.7.11-2 it calls SessionWorkPending(), which the idle update install
+# (IdleForUpdate) also asks. There IP direct sessions must still count, or the
+# app could restart for an update under someone connected over IP direct, so
+# SessionWorkPending gets the same parameter and only ServerBusy passes false.
+$serverSwitchPath = Join-Path $SourceDir $serverSwitch
+$sessionWorkPending = $false
+if (Test-Path -LiteralPath $serverSwitchPath) {
+  $sessionWorkPending = [System.IO.File]::ReadAllText($serverSwitchPath) -match 'GuiApplication::SessionWorkPending\('
+}
+if ($sessionWorkPending) {
+  $busyEdits = @(
+    # 3. The idle update install asks SessionWorkPending() with the default,
+    #    so it keeps waiting while someone is connected over IP direct, and it
+    #    does not ask ServerBusy(). Otherwise the set is skipped.
+    @{ RelPath = $guiApplication; Require = $true
+       Pattern = ('(?s)bool\s+GuiApplication::IdleForUpdate\(\)\s*\{(?:(?!\n\}|ServerBusy\().)*' +
+         '\bSessionWorkPending\(\)(?:(?!\n\}|ServerBusy\().)*\n\}') }
+    @{ RelPath = $appHeader
+       Pattern = '(\r?\n[ \t]*)bool\s+SessionWorkPending\(\)\s*;'
+       Replacement = '${1}bool SessionWorkPending(bool include_lan = true);'
+       DonePattern = 'bool SessionWorkPending\(bool include_lan = true\);' }
+    @{ RelPath = $serverSwitch
+       Pattern = 'bool\s+GuiApplication::SessionWorkPending\(\)\s*\{(\s*)if\s*\(\s*HasActiveSession\(\)'
+       Replacement = 'bool GuiApplication::SessionWorkPending(bool include_lan) {${1}if (HasActiveSession(include_lan)'
+       DonePattern = 'GuiApplication::SessionWorkPending\(bool include_lan\)\s*\{\s*if\s*\(HasActiveSession\(include_lan\)' }
+    @{ RelPath = $serverSwitch
+       Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*return\s+!IdConnectionsAllowed\(\)\s*\|\|\s*)SessionWorkPending\(\)'
+       Replacement = '${1}SessionWorkPending(false)'
+       DonePattern = 'ServerBusy\(\)\s*\{\s*return\s+!IdConnectionsAllowed\(\)\s*\|\|\s*SessionWorkPending\(false\)' }
+  )
+} else {
+  $busyEdits = @(
+    @{ RelPath = $serverSwitch
+       Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*)HasActiveSession\(\)'
+       Replacement = '${1}HasActiveSession(false)'
+       DonePattern = 'ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*HasActiveSession\(false\)' }
+  )
+}
+
 Invoke-EditSet -Optional -Name "ipswitch" -Edits @(
-  # What makes this safe, checked before anything is changed. If upstream
-  # changes either, the set is skipped and upstream's lock stays.
+  # What makes this safe, checked before anything is changed (the third check
+  # is with the ServerBusy edits above). If upstream changes any of them, the
+  # set is skipped and upstream's lock stays.
   # 1. Closing the ID connection, the first thing a server change does,
   #    leaves the "lan/" sessions alone.
   @{ RelPath = $connectionRuntime; Require = $true
@@ -194,12 +239,8 @@ Invoke-EditSet -Optional -Name "ipswitch" -Edits @(
        'if (!include_lan && entry.first.starts_with("lan/")) return false;${nl}${ind}' +
        'return entry.second == MiniRtcConnectionConnecting ||')
      DonePattern = 'bool GuiRuntime::HasActiveSession\(bool include_lan\)' }
-  # The check behind a server change, the previous-ID confirmation and saving
-  # a new server in the settings, on macOS and in the Windows background host.
-  @{ RelPath = $serverSwitch
-     Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*)HasActiveSession\(\)'
-     Replacement = '${1}HasActiveSession(false)'
-     DonePattern = 'ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*HasActiveSession\(false\)' }
+  # ServerBusy() leaves IP direct sessions out (see above).
+  $busyEdits
   # The server menu gets a lock of its own.
   @{ RelPath = $guiApplication
      Pattern = '(?<ind>[ \t]*)main->set_settings_session_active\(HasActiveSession\(\)\s*\|\|\s*server_switching_\);(?<nl>\r?\n)'
