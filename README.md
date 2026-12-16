@@ -197,6 +197,13 @@ Windows 检查编译出的程序，macOS 检查安装包解开后的 `CrossDesk.
 - `publish_site`：没有需要构建的平台时，也重新发布一次更新站点；
 - `republish`：改了补丁之后重新发布同一个上游版本，让已经装上它的机器也收到更新。两个平台都重建，版本号加第四位（见上面的「限制」），发布成一个新的 Release。需要配置更新通道，`only` 要保持 `all`。
 
+不想登录网页时，有推送权限就能启动 `republish`：推送一个 `rebuild/<上游标签>` 的标签，[`rebuild.yml`](.github/workflows/rebuild.yml) 会用 main 上的补丁重建那个版本。标签只是信号，启动后就可以删掉；再次重建同一个版本前要先删。
+
+```bash
+git push origin main:refs/tags/rebuild/v1.7.12-20261215
+git push origin --delete refs/tags/rebuild/v1.7.12-20261215
+```
+
 ## macOS 固定签名
 
 macOS 把“屏幕录制”和“辅助功能”权限记在应用的签名上。上游在没有 Developer ID 时打的是 ad-hoc 签名，每次构建都不一样，所以每次升级都要重新授权。
