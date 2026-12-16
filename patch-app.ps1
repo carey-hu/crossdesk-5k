@@ -11,6 +11,11 @@
 #            both during any session. Optional, like hidpi, for both
 #            installers.
 #
+#   ipmenu   The part of ipswitch people see: the server menu in the settings
+#            stays usable during an IP direct session. Separate, so that a
+#            redesigned settings page does not cost the confirmation of the
+#            previous ID as well. Applied only together with ipswitch.
+#
 #   channel  Only with -UpdateHost. The app looks for updates on, and downloads
 #            installers from, this repository's own host instead of upstream's.
 #            Upstream's two update hosts are replaced wherever the app names
@@ -18,8 +23,15 @@
 #            Required: a build that was asked for its own update channel must
 #            not ship pointing at upstream's, so a missing host fails the build.
 #
-# A set is applied completely or not at all. Each edit of the hidpi set must
-# match the upstream source exactly once. Running the script twice changes
+# Upstream changes this code every few days, so the sets depend on as little of
+# it as they can:
+#   - Functions are found by name, in whatever file they are. New lines,
+#     comments and moved code around an edit do not matter.
+#   - Where possible a set adds lines of its own and leaves upstream's alone.
+#   - What makes an edit safe is checked by meaning. If that can no longer be
+#     confirmed, the set is skipped: a missing feature is better than one that
+#     cuts off the person using it.
+# A set is applied completely or not at all. Running the script twice changes
 # nothing.
 param(
   [Parameter(Mandatory = $true)]
@@ -40,108 +52,247 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $skipped = New-Object System.Collections.Generic.List[string]
 $skippedAll = New-Object System.Collections.Generic.List[string]
 
-function Invoke-EditSet {
+# --- Reading the app ---------------------------------------------------------
+$appDir = "apps/desktop/src"
+$texts = @{}      # full path -> text, as the sets applied so far left it
+$stage = @{}      # full path -> text, as the set being applied changes it
+$functions = @{}  # function name -> the files that define a function of that name
+
+# A function definition: starts in the first column and has a body.
+$definition = '(?m)^(?![ \t#/}])[^\r\n;{}()=]*?\b(?<name>\w+)[ \t]*\((?<params>[^;{}]*?)\)(?<post>[^;{}()]*)\{'
+
+function Read-App {
+  $root = Join-Path $SourceDir $appDir
+  if (!(Test-Path -LiteralPath $root)) { return }
+  $extensions = @('.h', '.hh', '.hpp', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.m', '.mm', '.slint')
+  foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName)) {
+    if ($extensions -notcontains $file.Extension.ToLowerInvariant()) { continue }
+    $text = [System.IO.File]::ReadAllText($file.FullName)
+    $texts[$file.FullName] = $text
+    if ($file.Extension -eq '.slint') { continue }
+    foreach ($match in [regex]::Matches($text, $definition)) {
+      $name = $match.Groups['name'].Value
+      if (!$functions.ContainsKey($name)) { $functions[$name] = New-Object System.Collections.Generic.List[string] }
+      if (!$functions[$name].Contains($file.FullName)) { $functions[$name].Add($file.FullName) }
+    }
+  }
+}
+
+function Get-Text([string]$Path) {
+  if ($stage.ContainsKey($Path)) { return $stage[$Path] }
+  return $texts[$Path]
+}
+
+function Get-RelPath([string]$Path) {
+  $root = (Resolve-Path -LiteralPath (Join-Path $SourceDir $appDir)).Path
+  return "$appDir/" + ($Path.Substring($root.Length).TrimStart('\', '/') -replace '\\', '/')
+}
+
+# The files whose text matches the pattern.
+function Find-Files([string]$Pattern, [string]$Extension = '') {
+  return @($texts.Keys | Sort-Object | Where-Object {
+      ($Extension -eq '' -or $_.EndsWith($Extension)) -and [regex]::IsMatch((Get-Text $_), $Pattern) })
+}
+
+# Comments become nothing; strings stay. For checks, not for edits.
+function Remove-Comments([string]$Text) {
+  return [regex]::Replace($Text, '("(?:\\.|[^"\\\r\n])*")|//[^\r\n]*|/\*[\s\S]*?\*/', '$1')
+}
+
+# Every definition of the function, with its body: from after the opening brace
+# up to the closing one, which stands in the first column.
+function Find-Functions([string]$Name) {
+  if (!$functions.ContainsKey($Name)) { return }
+  foreach ($path in $functions[$Name]) {
+    $text = Get-Text $path
+    foreach ($match in [regex]::Matches($text, $definition)) {
+      if ($match.Groups['name'].Value -cne $Name) { continue }
+      $start = $match.Index + $match.Length
+      $lineEnd = $text.IndexOf("`n", $start)
+      if ($lineEnd -lt 0) { $lineEnd = $text.Length }
+      $line = $text.Substring($start, $lineEnd - $start).TrimEnd()
+      if ($line.EndsWith('}')) { $end = $start + $line.Length - 1 }  # all on one line
+      else { $end = $text.IndexOf("`n}", $start) }
+      if ($end -lt 0) { continue }
+      @{ Name = $Name; Path = $path; Start = $start; End = $end
+         Params = $match.Groups['params'].Value; Body = $text.Substring($start, $end - $start) }
+    }
+  }
+}
+
+function Find-Function([string]$Name) {
+  $found = @(Find-Functions $Name)
+  if ($found.Count -ne 1) { throw "expected one definition of $Name(), found $($found.Count)" }
+  return $found[0]
+}
+
+# The function and the app's functions it calls, directly or through others, so
+# that moving part of a function into a helper makes no difference.
+function Get-CallTree([string]$Name, [int]$Depth = 3) {
+  $seen = @{ $Name = $true }
+  $level = @(Find-Functions $Name)
+  for ($i = 0; $level.Count -gt 0; $i++) {
+    $level
+    if ($i -ge $Depth) { break }
+    $next = @()
+    foreach ($function in $level) {
+      foreach ($call in [regex]::Matches((Remove-Comments $function.Body), '(?:\bthis->|(?<![\w.>:]))(?<callee>[A-Z]\w*)\s*\(')) {
+        $callee = $call.Groups['callee'].Value
+        if ($seen.ContainsKey($callee)) { continue }
+        $seen[$callee] = $true
+        $next += @(Find-Functions $callee)
+      }
+    }
+    $level = $next
+  }
+}
+
+function Test-Calls([string]$Name, [string]$Callee) {
+  foreach ($function in @(Get-CallTree $Name)) {
+    if ((Remove-Comments $function.Body) -cmatch "(?<![\w.])$Callee\s*\(") { return $true }
+  }
+  return $false
+}
+
+function Set-Body($Function, [string]$Body) {
+  $text = Get-Text $Function.Path
+  $stage[$Function.Path] = $text.Remove($Function.Start, $Function.End - $Function.Start).Insert($Function.Start, $Body)
+}
+
+function Get-Newline([string]$Text) {
+  if ($Text.Contains("`r`n")) { return "`r`n" }
+  return "`n"
+}
+
+# Replaces the only match of the pattern in a text; $What names it in the error.
+function Edit-Once([string]$Text, [string]$Pattern, [string]$Replacement, [string]$What) {
+  $rx = New-Object System.Text.RegularExpressions.Regex $Pattern
+  $count = $rx.Matches($Text).Count
+  if ($count -ne 1) { throw "expected one $What, found $count" }
+  return $rx.Replace($Text, $Replacement)
+}
+
+# Runs the edits of an optional set. They change $stage only and throw when
+# upstream's code is not what they need; then nothing is written. Returns
+# whether the source now has the set.
+function Invoke-Set {
   param(
     [Parameter(Mandatory = $true)][string]$Name,
-    # Each edit: RelPath and Pattern, then either Require = $true (the pattern
-    # only has to be there) or Replacement and DonePattern.
-    [Parameter(Mandatory = $true)][hashtable[]]$Edits,
-    [switch]$Optional,
+    # A pattern that only a patched source matches.
+    [Parameter(Mandatory = $true)][string]$Done,
+    [Parameter(Mandatory = $true)][scriptblock]$Edits,
     # The platforms whose installers the set changes; none given means all.
     [string[]]$Platforms = @()
   )
-
-  $texts = @{}
-  $changed = @{}
-  $problems = New-Object System.Collections.Generic.List[string]
-  foreach ($edit in $Edits) {
-    $path = Join-Path $SourceDir $edit.RelPath
-    if (!$texts.ContainsKey($path)) {
-      if (!(Test-Path -LiteralPath $path)) {
-        $problems.Add("file not found: $($edit.RelPath)")
-        continue
-      }
-      $texts[$path] = [System.IO.File]::ReadAllText($path)
-    }
-    $text = $texts[$path]
-    if (!$edit.Require -and [regex]::IsMatch($text, $edit.DonePattern)) { continue }
-
-    $rx = New-Object System.Text.RegularExpressions.Regex $edit.Pattern
-    $count = $rx.Matches($text).Count
-    if ($count -ne 1) {
-      $problems.Add("expected exactly 1 match in $($edit.RelPath), found ${count}: $($edit.Pattern)")
-      continue
-    }
-    if ($edit.Require) { continue }
-    $texts[$path] = $rx.Replace($text, $edit.Replacement)
-    $changed[$path] = $edit.RelPath
+  if (@(Find-Files $Done).Count -gt 0) {
+    Write-Host "already patched ($Name)"
+    return $true
   }
-
-  if ($problems.Count -gt 0) {
-    $details = $problems -join [Environment]::NewLine
-    if ($Optional) {
-      # GitHub Actions shows this as an annotation on the run.
-      Write-Host "::warning::patch-app.ps1 skipped '$Name': upstream changed the code it edits."
-      Write-Warning ("skipped '$Name':" + [Environment]::NewLine + $details)
-      $skippedAll.Add($Name)
-      if ($Platform -eq "" -or $Platforms.Count -eq 0 -or $Platforms -contains $Platform) {
-        $skipped.Add($Name)
-      } else {
-        Write-Host "not reported: '$Name' changes nothing in the $Platform installer."
-      }
-      return
+  $stage.Clear()
+  try {
+    & $Edits | Out-Null
+    if ($stage.Count -eq 0) { throw "the edits changed nothing" }
+  } catch {
+    $stage.Clear()
+    # GitHub Actions shows this as an annotation on the run.
+    Write-Host "::warning::patch-app.ps1 skipped '$Name': upstream changed the code it edits."
+    Write-Warning "skipped '$Name': $($_.Exception.Message)"
+    $skippedAll.Add($Name)
+    if ($Platform -eq "" -or $Platforms.Count -eq 0 -or $Platforms -contains $Platform) {
+      $skipped.Add($Name)
+    } else {
+      Write-Host "not reported: '$Name' changes nothing in the $Platform installer."
     }
-    throw ("Cannot apply '$Name'. Upstream changed this code; update patch-app.ps1." +
-      [Environment]::NewLine + $details)
+    return $false
   }
-
-  foreach ($path in $changed.Keys) {
-    [System.IO.File]::WriteAllText($path, $texts[$path], $utf8NoBom)
-    Write-Host "patched ($Name): $($changed[$path])"
+  foreach ($path in @($stage.Keys | Sort-Object)) {
+    [System.IO.File]::WriteAllText($path, $stage[$path], $utf8NoBom)
+    $texts[$path] = $stage[$path]
+    Write-Host "patched ($Name): $(Get-RelPath $path)"
   }
-  if ($changed.Count -eq 0) { Write-Host "already patched ($Name)" }
+  $stage.Clear()
+  return $true
 }
+
+Read-App
 
 # --- hidpi -------------------------------------------------------------------
 # Upstream's virtual display is 1x only and stops at 3840x2160. With HiDPI on,
 # macOS offers each mode that fits twice into the pixel limit as a Retina mode:
 # 1920x1080 is backed by 3840x2160 pixels and 2560x1440 by 5120x2880. The
-# privacy screen (serial 2) is created by the same function and stays 1x.
-$headless = "apps/desktop/src/platform/macos/virtual_display/headless_display.mm"
-Invoke-EditSet -Optional -Name "hidpi" -Platforms macos -Edits @(
-  # The HiDPI edit below relies on two things: the function's parameter is
-  # called serial, and the headless display is number 1 (the privacy screen is
-  # 2). Up to v1.7.10 the 1 was the parameter's default value; since v1.7.11 it
-  # is the constant kHeadlessSerial.
-  @{ RelPath = $headless; Require = $true
-     Pattern = 'CDVirtualDisplay\*\s+CreateDisplay\(\s*(?:[\w:]+\s+)+serial\s*(?:=\s*1u?\s*)?\)' }
-  @{ RelPath = $headless; Require = $true
-     Pattern = 'CreateDisplay\(\s*(?:[\w:]+\s+)+serial\s*=\s*1u?\s*\)|\bkHeadlessSerial\s*=\s*1u?\s*;' }
+# privacy screen is created by the same function and stays 1x.
+[void](Invoke-Set -Name "hidpi" -Platforms macos -Done 'settings\.hiDPI\s*=\s*\w+\s*==\s*\d+\s*\?\s*YES\s*:\s*NO\s*;' -Edits {
+  # The function that creates the display is the one that turns HiDPI off.
+  $hiDpiOff = '(?<set>\b\w+)\.hiDPI\s*=\s*NO\s*;'
+  $path = @(Find-Files $hiDpiOff '.mm')
+  if ($path.Count -ne 1) { throw "expected one file that sets hiDPI = NO, found $($path.Count)" }
+  $path = $path[0]
+  $create = $null
+  foreach ($match in [regex]::Matches((Get-Text $path), $definition)) {
+    foreach ($candidate in @(Find-Functions $match.Groups['name'].Value)) {
+      if ($candidate.Path -eq $path -and $candidate.Body -match $hiDpiOff) { $create = $candidate }
+    }
+  }
+  if ($null -eq $create) { throw "no function sets hiDPI = NO" }
+  $file = Remove-Comments (Get-Text $path)
+  $body = $create.Body
+
+  # Which of its displays is the headless one: the number MacHeadlessDisplay
+  # passes, written out, as a constant, or as the parameter's default value.
+  $serial = [regex]::Match($body, '\.serialNum\s*=\s*(?<name>\w+)\s*;').Groups['name'].Value
+  if ($serial -eq '' -or $create.Params -notmatch "\b$serial\b") { throw "the display's serial number is not a parameter of $($create.Name)()" }
+  function Get-Number([string]$Value) {
+    if ($Value -match '^(\d+)[uU]?$') { return $Matches[1] }
+    $constant = [regex]::Match($file, "\b$([regex]::Escape($Value))\s*=\s*(?<n>\d+)[uU]?\s*;")
+    if ($Value -eq '' -or !$constant.Success) { throw "cannot tell the number of the display '$Value'" }
+    return $constant.Groups['n'].Value
+  }
+  $default = [regex]::Match($create.Params, "\b$serial\s*=\s*(?<value>\w+)").Groups['value'].Value
+  $headless = @()
+  $others = @()
+  foreach ($function in [regex]::Matches((Get-Text $path), $definition)) {
+    foreach ($caller in @(Find-Functions $function.Groups['name'].Value | Where-Object { $_.Path -eq $path })) {
+      foreach ($call in [regex]::Matches((Remove-Comments $caller.Body), "\b$($create.Name)\s*\(\s*(?<arg>\w*)\s*\)")) {
+        $arg = $call.Groups['arg'].Value
+        if ($arg -eq '') { $arg = $default }
+        if ($function.Value -match '\bMacHeadlessDisplay::') { $headless += (Get-Number $arg) } else { $others += (Get-Number $arg) }
+      }
+    }
+  }
+  $headless = @($headless | Select-Object -Unique)
+  if ($headless.Count -ne 1) { throw "expected one headless display, found $($headless.Count)" }
+  if ($others -contains $headless[0]) { throw "the headless display shares its number with another one" }
+
+  $body = Edit-Once $body '(?<a>\.hiDPI\s*=\s*)NO(?<b>\s*;)' "`${a}$serial == $($headless[0]) ? YES : NO`${b}" 'hiDPI = NO'
+
   # Pixel limit: 5120 wide, and 5120 * 9 / 16 = 2880 high.
-  @{ RelPath = $headless
-     Pattern = '(constexpr\s+uint32_t\s+kMaxDisplayWidth\s*=\s*)3840(\s*;)'
-     Replacement = '${1}5120${2}'
-     DonePattern = 'kMaxDisplayWidth\s*=\s*5120\s*;' }
-  @{ RelPath = $headless
-     Pattern = '(settings\.hiDPI\s*=\s*)NO(\s*;)'
-     Replacement = '${1}serial == 1 ? YES : NO${2}'
-     DonePattern = 'settings\.hiDPI\s*=\s*serial\s*==\s*1\s*\?\s*YES\s*:\s*NO\s*;' }
-  # Keep 1080p first (upstream's preferred mode) and keep 4K now that
-  # kMaxDisplayWidth means 5K.
-  @{ RelPath = $headless
-     Pattern = '(for\s*\(NSUInteger\s+width\s*:\s*\{)1920u,\s*kMaxDisplayWidth,\s*2560u,\s*1600u,\s*1280u(\}\))'
-     Replacement = '${1}1920u, 2560u, 3840u, kMaxDisplayWidth, 1600u, 1280u${2}'
-     DonePattern = '\{1920u,\s*2560u,\s*3840u,\s*kMaxDisplayWidth,\s*1600u,\s*1280u\}' }
+  $limit = [regex]::Match($body, '\.maxPixelsWide\s*=\s*(?<name>[A-Za-z_]\w*)\s*;').Groups['name'].Value
+  if ($limit -eq '') { throw "maxPixelsWide is not set from a constant" }
+  if ($body -notmatch "\.maxPixelsHigh\s*=\s*$limit\s*\*\s*9\s*/\s*16\s*;") { throw "maxPixelsHigh does not follow $limit" }
+
+  # Keep upstream's preferred mode first, and keep 4K now that the limit means
+  # 5K: the limit's place in the list goes to 2560, 3840 and the limit.
+  $list = [regex]::Match($body, "\{(?<items>[^{};]*\b$limit\b[^{};]*)\}\s*\)")
+  if (!$list.Success) { throw "no list of display widths with $limit" }
+  $items = @($list.Groups['items'].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  $unit = if ($items -match '^\d+u$') { 'u' } else { '' }
+  if ($items[0] -notmatch '^\d+u?$') { throw "the first display width is not a number" }
+  $new = @($items[0], "2560$unit", "3840$unit", $limit)
+  $new += @($items | Where-Object { $new -notcontains $_ })
+  $body = $body.Remove($list.Groups['items'].Index, $list.Groups['items'].Length).Insert($list.Groups['items'].Index, ($new -join ', '))
+
   # If macOS refuses the HiDPI configuration, fall back to upstream's plain
   # one instead of losing the virtual display.
-  @{ RelPath = $headless
-     Pattern = '(settings\.modes\s*=\s*standardModes;[ \t]*(\r?\n))([ \t]*)return\s+\[screen applySettings:settings\]\s*\?\s*screen\s*:\s*nil;'
-     Replacement = ('${1}${3}if ([screen applySettings:settings]) return screen;${2}' +
-       '${3}// 5K build: macOS refused the HiDPI configuration; use the plain one.${2}' +
-       '${3}settings.hiDPI = NO;${2}' +
-       '${3}return [screen applySettings:settings] ? screen : nil;')
-     DonePattern = 'settings\.hiDPI\s*=\s*NO;\s*\r?\n\s*return\s+\[screen applySettings:settings\]' }
-)
+  $newline = Get-Newline $body
+  $body = Edit-Once $body '(?<ind>[ \t]*)return\s+(?<try>\[\w+\s+applySettings:(?<set>\w+)\])\s*\?\s*(?<screen>\w+)\s*:\s*nil\s*;' (
+    "`${ind}if (`${try}) return `${screen};$newline" +
+    "`${ind}// 5K build: macOS refused the HiDPI configuration; use the plain one.$newline" +
+    "`${ind}`${set}.hiDPI = NO;$newline" +
+    "`${ind}return `${try} ? `${screen} : nil;") 'last attempt to apply the settings'
+
+  Set-Body $create $body
+  $stage[$path] = Edit-Once $stage[$path] "(?<a>\b$limit\s*=\s*)3840(?<b>[uU]?\s*;)" '${a}5120${b}' "$limit = 3840"
+})
 
 # --- ipswitch ----------------------------------------------------------------
 # Upstream refuses to change the signalling server, or to confirm a previous
@@ -151,112 +302,155 @@ Invoke-EditSet -Optional -Name "hidpi" -Platforms macos -Edits @(
 #
 # An IP direct session does not depend on the signalling server: upstream's
 # own teardown of the ID connection already skips "lan/" sessions and leaves
-# the IP listener running. So these edits leave IP direct sessions out of the
-# check that guards a server change and out of the lock on the server menu.
-# ID sessions, and sessions this machine controls, still block a change. If
-# the change fails, upstream keeps the previous server, as before.
+# the IP listener running. So ServerBusy(), the check behind a server change,
+# the confirmation and saving a new server, on macOS and in the Windows
+# background host, stops counting them. ID sessions, and sessions this machine
+# controls, still block a change. If the change fails, upstream keeps the
+# previous server, as before.
+#
+# How: while an IgnoreIpSessions object exists, HasActiveSession() leaves IP
+# direct sessions out. ServerBusy() holds one, so it does not matter how many
+# functions upstream puts between the two. Everybody else who asks, such as the
+# idle update install, still gets upstream's answer: the app must not restart
+# for an update under someone connected over IP direct.
 #
 # The other settings locked during a session stay locked: codec, autostart,
 # the background service and the file path act on the open session or on the
 # process that carries it, and the proxy and relay options would be saved but
 # not applied until the next reconnect.
-$runtimeHeader = "apps/desktop/src/gui/runtime/gui_runtime.h"
-$connectionRuntime = "apps/desktop/src/gui/runtime/connection_runtime.cpp"
-$serverSwitch = "apps/desktop/src/gui/runtime/server_switch.cpp"
-$appHeader = "apps/desktop/src/gui/application/gui_application.h"
-$guiApplication = "apps/desktop/src/gui/application/gui_application.cpp"
-$mainWindow = "apps/desktop/src/gui/ui/main_window.slint"
-$lanRuntime = "apps/desktop/src/gui/runtime/lan_runtime.cpp"
+$ipSwitch = Invoke-Set -Name "ipswitch" -Done 'struct IgnoreIpSessions\b' -Edits {
+  # What makes this safe, checked before anything is changed.
+  # 1. Closing the ID connection, the first thing a server change does, leaves
+  #    the "lan/" sessions alone.
+  $skipsLan = 'rfind\("lan/",\s*0\)\s*!=\s*0|!\s*[\w.]+\.starts_with\("lan/"\)|' +
+    '(?:rfind\("lan/",\s*0\)\s*==\s*0|(?<!!\s*[\w.]*)\.starts_with\("lan/"\))\s*\)\s*\{?\s*continue;'
+  [void](Find-Function 'CloseConnectionPeer')
+  if (@(Get-CallTree 'CloseConnectionPeer' 1 | Where-Object { (Remove-Comments $_.Body) -cmatch $skipsLan }).Count -eq 0) {
+    throw 'CloseConnectionPeer() no longer visibly leaves "lan/" sessions alone'
+  }
+  # 2. Applying the settings after a change keeps a running IP listener:
+  #    InitializeLan() returns when there is one, before it touches it.
+  $initialize = Remove-Comments (Find-Function 'InitializeLan').Body
+  $keeps = [regex]::Match($initialize, '\bif\s*\((?:[^;{}&()]*\|\|)?\s*lan_\s*(?:\|\|[^;{}]*)?\)\s*\{?\s*return\s*;')
+  $before = if ($keeps.Success) { $initialize.Substring(0, $keeps.Index) } else { '' }
+  if (!$keeps.Success -or $before -cmatch '\blan_\b' -or
+      ($before -replace '[^{]', '').Length -ne ($before -replace '[^}]', '').Length) {
+    throw 'InitializeLan() no longer visibly keeps a running IP listener'
+  }
+  # 3. The install of updates while idle does not ask ServerBusy().
+  foreach ($name in @($functions.Keys | Where-Object { $_ -cmatch 'Idle' })) {
+    if (Test-Calls $name 'ServerBusy') { throw "$name() asks ServerBusy(), which would then ignore IP direct sessions" }
+  }
+  # 4. ServerBusy() asks HasActiveSession(); otherwise the edits do nothing.
+  $busy = Find-Function 'ServerBusy'
+  if (!(Test-Calls 'ServerBusy' 'HasActiveSession')) { throw 'ServerBusy() no longer asks HasActiveSession()' }
 
-# ServerBusy() is the check behind a server change, the previous-ID
-# confirmation and saving a new server in the settings, on macOS and in the
-# Windows background host. Up to v1.7.11 it calls HasActiveSession() itself.
-# Since v1.7.11-2 it calls SessionWorkPending(), which the idle update install
-# (IdleForUpdate) also asks. There IP direct sessions must still count, or the
-# app could restart for an update under someone connected over IP direct, so
-# SessionWorkPending gets the same parameter and only ServerBusy passes false.
-$serverSwitchPath = Join-Path $SourceDir $serverSwitch
-$sessionWorkPending = $false
-if (Test-Path -LiteralPath $serverSwitchPath) {
-  $sessionWorkPending = [System.IO.File]::ReadAllText($serverSwitchPath) -match 'GuiApplication::SessionWorkPending\('
-}
-if ($sessionWorkPending) {
-  $busyEdits = @(
-    # 3. The idle update install asks SessionWorkPending() with the default,
-    #    so it keeps waiting while someone is connected over IP direct, and it
-    #    does not ask ServerBusy(). Otherwise the set is skipped.
-    @{ RelPath = $guiApplication; Require = $true
-       Pattern = ('(?s)bool\s+GuiApplication::IdleForUpdate\(\)\s*\{(?:(?!\n\}|ServerBusy\().)*' +
-         '\bSessionWorkPending\(\)(?:(?!\n\}|ServerBusy\().)*\n\}') }
-    @{ RelPath = $appHeader
-       Pattern = '(\r?\n[ \t]*)bool\s+SessionWorkPending\(\)\s*;'
-       Replacement = '${1}bool SessionWorkPending(bool include_lan = true);'
-       DonePattern = 'bool SessionWorkPending\(bool include_lan = true\);' }
-    @{ RelPath = $serverSwitch
-       Pattern = 'bool\s+GuiApplication::SessionWorkPending\(\)\s*\{(\s*)if\s*\(\s*HasActiveSession\(\)'
-       Replacement = 'bool GuiApplication::SessionWorkPending(bool include_lan) {${1}if (HasActiveSession(include_lan)'
-       DonePattern = 'GuiApplication::SessionWorkPending\(bool include_lan\)\s*\{\s*if\s*\(HasActiveSession\(include_lan\)' }
-    @{ RelPath = $serverSwitch
-       Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*return\s+!IdConnectionsAllowed\(\)\s*\|\|\s*)SessionWorkPending\(\)'
-       Replacement = '${1}SessionWorkPending(false)'
-       DonePattern = 'ServerBusy\(\)\s*\{\s*return\s+!IdConnectionsAllowed\(\)\s*\|\|\s*SessionWorkPending\(false\)' }
-  )
-} else {
-  $busyEdits = @(
-    @{ RelPath = $serverSwitch
-       Pattern = '(bool\s+GuiApplication::ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*)HasActiveSession\(\)'
-       Replacement = '${1}HasActiveSession(false)'
-       DonePattern = 'ServerBusy\(\)\s*\{\s*if\s*\(!IdConnectionsAllowed\(\)\s*\|\|\s*HasActiveSession\(false\)' }
-  )
+  # The switch, next to the declaration of HasActiveSession().
+  $declared = '(?<line>\n(?<ind>[ \t]+)(?:\[\[nodiscard\]\]\s*)?(?:virtual\s+)?bool\s+HasActiveSession\s*\([^;{}]*;[^\r\n]*)'
+  $header = @(Find-Files $declared '.h')
+  if ($header.Count -ne 1) { throw "expected one declaration of HasActiveSession(), found $($header.Count)" }
+  $text = Get-Text $header[0]
+  $nl = Get-Newline $text
+  $stage[$header[0]] = Edit-Once $text $declared (
+    '${line}' + $nl +
+    '${ind}// 5K build: while one of these exists on a thread, HasActiveSession() leaves' + $nl +
+    '${ind}// out the IP direct sessions this machine hosts.' + $nl +
+    '${ind}struct IgnoreIpSessions {' + $nl +
+    '${ind}  IgnoreIpSessions() { ++Depth(); }' + $nl +
+    '${ind}  ~IgnoreIpSessions() { --Depth(); }' + $nl +
+    '${ind}  IgnoreIpSessions(const IgnoreIpSessions&) = delete;' + $nl +
+    '${ind}  IgnoreIpSessions& operator=(const IgnoreIpSessions&) = delete;' + $nl +
+    '${ind}  static bool Active() { return Depth() > 0; }' + $nl +
+    '${ind} private:' + $nl +
+    '${ind}  static int& Depth() { static thread_local int depth = 0; return depth; }' + $nl +
+    '${ind}};') 'declaration of HasActiveSession()'
+
+  # HasActiveSession() counts IP direct sessions in two places: the listener,
+  # and the "lan/" entries among the controllers' connections.
+  $listener = '\blan_\s*&&\s*!?\s*lan_->\w+\(\)'
+  $entries = 'connection_status_(?:\.end\(\))?\s*,\s*\[[^\]]*\]\s*\(\s*(?:const\s+)?auto\s*&+\s*(?<entry>\w+)\s*\)\s*\{'
+  $loop = '(?<for>\bfor\s*\(\s*(?:const\s+)?auto\s*&+\s*\[\s*(?<id>\w+)\s*,\s*\w+\s*\]\s*:\s*connection_status_\s*\))'
+  $edited = 0
+  foreach ($name in @(Get-CallTree 'HasActiveSession' | ForEach-Object { $_.Name } | Select-Object -Unique)) {
+    $functionCount = @(Find-Functions $name).Count
+    for ($i = 0; $i -lt $functionCount; $i++) {
+      $function = @(Find-Functions $name)[$i]
+      $body = $function.Body
+      $code = Remove-Comments $body
+      if ($code -cnotmatch '\blan_\b|\bconnection_status_\b') { continue }
+      if ([regex]::Replace($code, $listener, '') -cmatch '\blan_\b') { throw "$name() uses the IP listener in a new way" }
+      $body = [regex]::Replace($body, "\(($listener)\)", '(!IgnoreIpSessions::Active() && $1)')
+      $body = [regex]::Replace($body, "(?<!Active\(\) && )$listener", '(!IgnoreIpSessions::Active() && $0)')
+      if ($code -cmatch '\bconnection_status_\b') {
+        $newline = Get-Newline $body
+        if ($body -match $entries) {
+          $body = Edit-Once $body "(?<all>$entries)(?<gap>\s*)" (
+            '${all}${gap}if (IgnoreIpSessions::Active() && ${entry}.first.starts_with("lan/")) return false;${gap}') 'look at the connections'
+        } elseif ($body -match $loop) {
+          $body = Edit-Once $body $loop '${for} if (!IgnoreIpSessions::Active() || !${id}.starts_with("lan/"))' 'loop over the connections'
+        } else {
+          throw "$name() looks at the connections in a new way"
+        }
+        $edited++
+      }
+      Set-Body $function $body
+    }
+  }
+  if ($edited -ne 1) { throw "expected HasActiveSession() to look at the connections once, found $edited" }
+
+  $busy = Find-Function 'ServerBusy'
+  $gap = [regex]::Match($busy.Body, '^\s*').Value
+  Set-Body $busy ($gap + 'const IgnoreIpSessions ignore_ip_sessions;  // 5K build' +
+    $(if ($gap.Contains("`n")) { $gap } else { (Get-Newline (Get-Text $busy.Path)) + '  ' }) + $busy.Body.Substring($gap.Length))
 }
 
-Invoke-EditSet -Optional -Name "ipswitch" -Edits @(
-  # What makes this safe, checked before anything is changed (the third check
-  # is with the ServerBusy edits above). If upstream changes any of them, the
-  # set is skipped and upstream's lock stays.
-  # 1. Closing the ID connection, the first thing a server change does,
-  #    leaves the "lan/" sessions alone.
-  @{ RelPath = $connectionRuntime; Require = $true
-     Pattern = 'if\s*\(id\.rfind\("lan/",\s*0\)\s*!=\s*0\)\s*controllers\.push_back\(id\);' }
-  # 2. Applying the settings after a change keeps a running IP listener.
-  @{ RelPath = $lanRuntime; Require = $true
-     Pattern = 'void\s+GuiRuntime::InitializeLan\(\)\s*\{\s*if\s*\(stopping_\s*\|\|\s*lan_\s*\|\|' }
-  # HasActiveSession(false): the same check without IP direct sessions.
-  @{ RelPath = $runtimeHeader
-     Pattern = '(\r?\n[ \t]*)bool\s+HasActiveSession\(\)\s*;'
-     Replacement = '${1}bool HasActiveSession(bool include_lan = true);'
-     DonePattern = 'bool HasActiveSession\(bool include_lan = true\);' }
-  # The listener and the "lan/" entries are the IP direct sessions this
-  # machine hosts. Everything else in the function stays as upstream has it.
-  @{ RelPath = $connectionRuntime
-     Pattern = ('(?s)bool\s+GuiRuntime::HasActiveSession\(\)\s*\{' +
-       '(?<a>(?:(?!\n\}).)*?)if\s*\(lan_\s*&&\s*!lan_->Quiescent\(\)\)\s*return\s+true;' +
-       '(?<b>(?:(?!\n\}).)*?)\[\]\(const\s+auto&\s+entry\)\s*\{(?<nl>\r?\n)(?<ind>[ \t]*)' +
-       'return\s+entry\.second\s*==\s*MiniRtcConnectionConnecting\s*\|\|')
-     Replacement = ('bool GuiRuntime::HasActiveSession(bool include_lan) {' +
-       '${a}if (include_lan && lan_ && !lan_->Quiescent()) return true;' +
-       '${b}[include_lan](const auto& entry) {${nl}${ind}' +
-       'if (!include_lan && entry.first.starts_with("lan/")) return false;${nl}${ind}' +
-       'return entry.second == MiniRtcConnectionConnecting ||')
-     DonePattern = 'bool GuiRuntime::HasActiveSession\(bool include_lan\)' }
-  # ServerBusy() leaves IP direct sessions out (see above).
-  $busyEdits
-  # The server menu gets a lock of its own.
-  @{ RelPath = $guiApplication
-     Pattern = '(?<ind>[ \t]*)main->set_settings_session_active\(HasActiveSession\(\)\s*\|\|\s*server_switching_\);(?<nl>\r?\n)'
-     Replacement = ('${ind}main->set_settings_session_active(HasActiveSession() || server_switching_);${nl}' +
-       '${ind}// 5K build: an IP direct session does not lock the signalling server.${nl}' +
-       '${ind}main->set_settings_id_session_active(HasActiveSession(false) || server_switching_);${nl}')
-     DonePattern = 'set_settings_id_session_active\(' }
-  @{ RelPath = $mainWindow
-     Pattern = '(?<ind>[ \t]*)in\s+property\s+<bool>\s+settings-session-active:\s*false;(?<nl>\r?\n)'
-     Replacement = '${ind}in property <bool> settings-session-active: false;${nl}${ind}in property <bool> settings-id-session-active: false;${nl}'
-     DonePattern = 'in property <bool> settings-id-session-active: false;' }
-  @{ RelPath = $mainWindow
-     Pattern = '(model:\s*root\.server-options;\s*current-index\s*<=>\s*root\.server-index;\s*enabled:\s*!root\.)settings-session-active(\s*&&\s*!root\.ip-only-draft;)'
-     Replacement = '${1}settings-id-session-active${2}'
-     DonePattern = 'root\.server-index;\s*enabled:\s*!root\.settings-id-session-active' }
-)
+# --- ipmenu ------------------------------------------------------------------
+# The server menu in the settings gets a lock of its own, which leaves IP
+# direct sessions out like ServerBusy() does.
+if ($ipSwitch) {
+  [void](Invoke-Set -Name "ipmenu" -Done 'settings-id-session-active' -Edits {
+    # Where the app tells the page that a session is open, tell it the second
+    # answer too: the same expression, without IP direct sessions.
+    $tells = '(?<ind>[ \t]*)(?<page>[\w.>()-]*?)\bset_settings_session_active\((?<open>[^;]*)\);'
+    $files = @(Find-Files $tells | Where-Object { !$_.EndsWith('.slint') })
+    if ($files.Count -eq 0) { throw 'nothing sets settings-session-active' }
+    foreach ($path in $files) {
+      $text = Get-Text $path
+      $nl = Get-Newline $text
+      foreach ($match in [regex]::Matches($text, $tells)) {
+        if (!$match.Groups['open'].Value.Contains('HasActiveSession(')) { throw 'settings-session-active no longer comes from HasActiveSession()' }
+      }
+      $stage[$path] = [regex]::Replace($text, $tells, (
+        '$0' + $nl + '${ind}// 5K build: an IP direct session does not lock the signalling server.' + $nl +
+        '${ind}${page}set_settings_id_session_active([&]() -> bool {' + $nl +
+        '${ind}  const IgnoreIpSessions ignore_ip_sessions;' + $nl +
+        '${ind}  return ${open};' + $nl + '${ind}}());'))
+    }
+
+    # The page: a property for it, and the server menu's lock uses it.
+    $property = '(?<line>\n(?<head>[ \t]*(?:in|in-out)\s+property\s*<bool>\s*)settings-session-active\s*(?::[^;]*)?;)'
+    $pages = @(Find-Files $property '.slint')
+    if ($pages.Count -ne 1) { throw "expected one page with settings-session-active, found $($pages.Count)" }
+    $text = Get-Text $pages[0]
+    $nl = Get-Newline $text
+    $text = Edit-Once $text $property ('${line}' + $nl + '${head}settings-id-session-active: false;') 'property settings-session-active'
+
+    $menu = [regex]::Matches($text, '<=>\s*root\.server-index(?![\w-])')
+    if ($menu.Count -ne 1) { throw "expected one menu bound to server-index, found $($menu.Count)" }
+    # The element around that binding.
+    $depth = 0
+    for ($open = $menu[0].Index; $open -ge 0; $open--) {
+      if ($text[$open] -eq '}') { $depth++ } elseif ($text[$open] -eq '{') { if ($depth -eq 0) { break }; $depth-- }
+    }
+    $depth = 0
+    for ($close = $menu[0].Index; $close -lt $text.Length; $close++) {
+      if ($text[$close] -eq '{') { $depth++ } elseif ($text[$close] -eq '}') { if ($depth -eq 0) { break }; $depth-- }
+    }
+    if ($open -lt 0 -or $close -ge $text.Length) { throw 'cannot find the element around the server menu' }
+    $element = Edit-Once $text.Substring($open, $close - $open) '(?<a>\benabled\s*:[^;{}]*\broot\.)settings-session-active(?![\w-])' '${a}settings-id-session-active' 'lock on the server menu'
+    $stage[$pages[0]] = $text.Remove($open, $close - $open).Insert($open, $element)
+  })
+}
 
 # --- channel -----------------------------------------------------------------
 # The app fetches https://<host>/version.json and downloads the installer from
