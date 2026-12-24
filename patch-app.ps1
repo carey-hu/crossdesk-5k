@@ -6,6 +6,12 @@
 #            warning and the build goes on with upstream's display. The build
 #            workflow then opens an issue about the macOS installer.
 #
+#   follow5k Macs whose resolution follows the controller's window, a feature
+#            upstream added after v1.7.13-4: the largest sharp size goes from
+#            4K to 5K. Releases without the feature have nothing to change.
+#            Optional, like hidpi, and separate from it, so that one can apply
+#            without the other.
+#
 #   ipswitch Someone connected over IP direct can change the signalling server
 #            and confirm the previous ID after an upgrade; upstream refuses
 #            both during any session. Optional, like hidpi, for both
@@ -59,7 +65,7 @@ $stage = @{}      # full path -> text, as the set being applied changes it
 $functions = @{}  # function name -> the files that define a function of that name
 
 # A function definition: starts in the first column and has a body.
-$definition = '(?m)^(?![ \t#/}])[^\r\n;{}()=]*?\b(?<name>\w+)[ \t]*\((?<params>[^;{}]*?)\)(?<post>[^;{}()]*)\{'
+$definition = '(?m)^(?![ \t#/}])[^\r\n;{}()=]*?\b(?<name>\w+)[ \t]*\((?<params>(?:[^;{}]|\{\s*\})*?)\)(?<post>[^;{}()]*)\{'
 
 function Read-App {
   $root = Join-Path $SourceDir $appDir
@@ -220,12 +226,14 @@ Read-App
 # Upstream's virtual display is 1x only and stops at 3840x2160. With HiDPI on,
 # macOS offers each mode that fits twice into the pixel limit as a Retina mode:
 # 1920x1080 is backed by 3840x2160 pixels and 2560x1440 by 5120x2880. The
-# privacy screen is created by the same function and stays 1x.
-[void](Invoke-Set -Name "hidpi" -Platforms macos -Done 'settings\.hiDPI\s*=\s*\w+\s*==\s*\d+\s*\?\s*YES\s*:\s*NO\s*;' -Edits {
-  # The function that creates the display is the one that turns HiDPI off.
-  $hiDpiOff = '(?<set>\b\w+)\.hiDPI\s*=\s*NO\s*;'
+# same function creates the privacy screen and the temporary one that follows
+# the controller's window; those keep the density upstream gives them.
+[void](Invoke-Set -Name "hidpi" -Platforms macos -Done '5K build: macOS refused the HiDPI configuration' -Edits {
+  # The function that creates the display is the one that sets HiDPI: always off
+  # up to v1.7.13, later on for the sizes that follow the controller's window.
+  $hiDpiOff = '\.hiDPI\s*=\s*(?<value>[^;=][^;]*?)\s*;'
   $path = @(Find-Files $hiDpiOff '.mm')
-  if ($path.Count -ne 1) { throw "expected one file that sets hiDPI = NO, found $($path.Count)" }
+  if ($path.Count -ne 1) { throw "expected one file that sets hiDPI, found $($path.Count)" }
   $path = $path[0]
   $create = $null
   foreach ($match in [regex]::Matches((Get-Text $path), $definition)) {
@@ -233,7 +241,7 @@ Read-App
       if ($candidate.Path -eq $path -and $candidate.Body -match $hiDpiOff) { $create = $candidate }
     }
   }
-  if ($null -eq $create) { throw "no function sets hiDPI = NO" }
+  if ($null -eq $create) { throw "no function sets hiDPI" }
   $file = Remove-Comments (Get-Text $path)
   $body = $create.Body
 
@@ -252,7 +260,7 @@ Read-App
   $others = @()
   foreach ($function in [regex]::Matches((Get-Text $path), $definition)) {
     foreach ($caller in @(Find-Functions $function.Groups['name'].Value | Where-Object { $_.Path -eq $path })) {
-      foreach ($call in [regex]::Matches((Remove-Comments $caller.Body), "\b$($create.Name)\s*\(\s*(?<arg>\w*)\s*\)")) {
+      foreach ($call in [regex]::Matches((Remove-Comments $caller.Body), "\b$($create.Name)\s*\(\s*(?<arg>\w*)\s*[,)]")) {
         $arg = $call.Groups['arg'].Value
         if ($arg -eq '') { $arg = $default }
         if ($function.Value -match '\bMacHeadlessDisplay::') { $headless += (Get-Number $arg) } else { $others += (Get-Number $arg) }
@@ -263,7 +271,9 @@ Read-App
   if ($headless.Count -ne 1) { throw "expected one headless display, found $($headless.Count)" }
   if ($others -contains $headless[0]) { throw "the headless display shares its number with another one" }
 
-  $body = Edit-Once $body '(?<a>\.hiDPI\s*=\s*)NO(?<b>\s*;)' "`${a}$serial == $($headless[0]) ? YES : NO`${b}" 'hiDPI = NO'
+  $value = [regex]::Match($body, $hiDpiOff).Groups['value'].Value
+  $wanted = if ($value -ceq 'NO') { "$serial == $($headless[0]) ? YES : NO" } else { "($value) || $serial == $($headless[0])" }
+  $body = Edit-Once $body $hiDpiOff (".hiDPI = $wanted;" -replace '\$', '$$$$') 'hiDPI setting'
 
   # Pixel limit: 5120 wide, and 5120 * 9 / 16 = 2880 high.
   $limit = [regex]::Match($body, '\.maxPixelsWide\s*=\s*(?<name>[A-Za-z_]\w*)\s*;').Groups['name'].Value
@@ -277,7 +287,8 @@ Read-App
   $items = @($list.Groups['items'].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   $unit = if ($items -match '^\d+u$') { 'u' } else { '' }
   if ($items[0] -notmatch '^\d+u?$') { throw "the first display width is not a number" }
-  $new = @($items[0], "2560$unit", "3840$unit", $limit)
+  $top = @($items | Where-Object { $_ -match "\b$limit\b" })[0]  # may be written int(limit)
+  $new = @($items[0], "2560$unit", "3840$unit", $top)
   $new += @($items | Where-Object { $new -notcontains $_ })
   $body = $body.Remove($list.Groups['items'].Index, $list.Groups['items'].Length).Insert($list.Groups['items'].Index, ($new -join ', '))
 
@@ -286,6 +297,7 @@ Read-App
   $newline = Get-Newline $body
   $body = Edit-Once $body '(?<ind>[ \t]*)return\s+(?<try>\[\w+\s+applySettings:(?<set>\w+)\])\s*\?\s*(?<screen>\w+)\s*:\s*nil\s*;' (
     "`${ind}if (`${try}) return `${screen};$newline" +
+    "`${ind}if ($serial != $($headless[0])) return nil;$newline" +
     "`${ind}// 5K build: macOS refused the HiDPI configuration; use the plain one.$newline" +
     "`${ind}`${set}.hiDPI = NO;$newline" +
     "`${ind}return `${try} ? `${screen} : nil;") 'last attempt to apply the settings'
@@ -293,6 +305,37 @@ Read-App
   Set-Body $create $body
   $stage[$path] = Edit-Once $stage[$path] "(?<a>\b$limit\s*=\s*)3840(?<b>[uU]?\s*;)" '${a}5120${b}' "$limit = 3840"
 })
+
+# --- follow5k ----------------------------------------------------------------
+# When the resolution follows the controller's window, the Mac shows a temporary
+# display of that size, 2x when the controller's own screen is scaled. Upstream
+# allows it 4096 pixels a side and 3840x2160 in all, and falls back to 1x above
+# that: full screen on a 5K monitor, 2560x1440 points, comes out blurred. The
+# limits go to 5120 a side and 5120x2880 in all.
+#
+# A release has the feature when it turns HiDPI on for some of its displays.
+$follows = @(Find-Files '\.hiDPI\s*=(?!=)(?!\s*(?:\w+\s*==\s*\d+\s*\?\s*YES\s*:\s*)?NO\s*;)' '.mm').Count -gt 0
+if ($follows) {
+  [void](Invoke-Set -Name "follow5k" -Platforms macos -Done '<=\s*(?:5120\s*\*\s*2880|7680\s*\*\s*4320)\b' -Edits {
+    # The one Mac function that compares a size with 4K.
+    $area = '(?<a><=\s*)3840(?<b>\s*\*\s*)2160\b'
+    $checks = @()
+    foreach ($path in @(Find-Files $area | Where-Object { (Get-RelPath $_) -match 'mac' })) {
+      $names = @([regex]::Matches((Get-Text $path), $definition) | ForEach-Object { $_.Groups['name'].Value } | Select-Object -Unique)
+      foreach ($name in $names) {
+        $checks += @(Find-Functions $name | Where-Object { $_.Path -eq $path -and $_.Body -match $area })
+      }
+    }
+    if ($checks.Count -ne 1) { throw "expected one function that limits a followed size to 4K, found $($checks.Count)" }
+    $body = Edit-Once $checks[0].Body $area '${a}5120${b}2880' 'limit of 3840 * 2160 pixels'
+    $body = [regex]::Replace($body, '(?<a><=\s*)4096\b', '${a}5120')
+    # Any other limit, a number or a constant, could keep the old ceiling.
+    foreach ($other in [regex]::Matches((Remove-Comments $body), '\b(?:\d{4,}|k[A-Z]\w*)\b')) {
+      if (@('5120', '2880') -notcontains $other.Value) { throw "$($checks[0].Name)() has another limit, $($other.Value)" }
+    }
+    Set-Body $checks[0] $body
+  })
+}
 
 # --- ipswitch ----------------------------------------------------------------
 # Upstream refuses to change the signalling server, or to confirm a previous
