@@ -1,0 +1,68 @@
+name: Upstream status
+
+# Keeps the issue "上游动态" up to date: upstream's latest release and whether
+# the 5K build has caught up, whether each patch still fits upstream's
+# development branch, and what upstream is working on. See upstream-status.mjs.
+#
+# canary.yml stays the alarm: it fails, and an issue is opened, when something
+# has to be done. This one only informs, so a patch that no longer fits does
+# not make it fail.
+on:
+  # relay.yml starts it about once an hour.
+  workflow_dispatch:
+  # A changed patch shows its result right away.
+  push:
+    branches: [main]
+    paths:
+      - patch-5k.ps1
+      - patch-app.ps1
+      - upstream-status.mjs
+      - .github/workflows/upstream-status.yml
+
+permissions:
+  contents: read
+
+# One at a time: two runs would both see the same change and comment twice.
+concurrency:
+  group: upstream-status
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: kunkundi/crossdesk
+
+jobs:
+  status:
+    name: Update the status issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Get upstream's history
+        # Commits and file names only, to list what changed since the release.
+        run: git -C upstream fetch --quiet --unshallow --filter=blob:none --no-recurse-submodules --tags origin
+
+      - name: Checkout 5K scripts
+        uses: actions/checkout@v5
+        with:
+          path: _5k
+          persist-credentials: false
+
+      - name: Try the patches
+        run: node _5k/upstream-status.mjs check --upstream upstream --out status.json
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_HOST: ${{ vars.CROSSDESK_5K_UPDATE_HOST }}
+        run: node _5k/upstream-status.mjs report --upstream upstream --in status.json

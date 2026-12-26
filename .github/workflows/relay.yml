@@ -64,6 +64,10 @@ jobs:
           hour=$((10#$(date -u +%H)))
           if (( hour % 6 == 0 )); then gh workflow run canary.yml --ref main; fi
 
+      - name: Start the update of the status issue
+        if: ${{ !cancelled() }}
+        run: gh workflow run upstream-status.yml --ref main
+
       - name: Report failed checks
         if: ${{ !cancelled() }}
         run: |
@@ -100,6 +104,8 @@ jobs:
             "打开上面的链接看是哪一步失败。常见原因是上游改了代码，补丁打不上，需要更新补丁脚本。" || status=1
           report canary.yml "补丁打不上上游的开发分支" \
             "上游还没有发版，但下一个版本发布后构建会失败、会缺补丁，或者更新清单的格式会对不上。打开上面的链接看是哪一项没通过，提前更新补丁脚本或 make-update-manifest.mjs。" || status=1
+          report upstream-status.yml "上游动态没有更新" \
+            "「上游动态」那个 Issue 里的内容可能是旧的，构建和提前预警不受影响。打开上面的链接看是哪一步失败；偶尔一次多半是 GitHub 的临时故障，下一个小时会自动重试。" || status=1
           report relay.yml "$RELAY_ISSUE" \
             "打开上面的链接看是哪一步失败。只要仓库的 Actions 页面里还有一次 Hourly relay 在等待，自动检查就还在继续。" || status=1
           exit $status
