@@ -186,11 +186,13 @@ function Invoke-Set {
     [Parameter(Mandatory = $true)][string]$Name,
     # A pattern that only a patched source matches.
     [Parameter(Mandatory = $true)][string]$Done,
+    # Only files whose path matches this can show that; none given means all.
+    [string]$DoneIn = '',
     [Parameter(Mandatory = $true)][scriptblock]$Edits,
     # The platforms whose installers the set changes; none given means all.
     [string[]]$Platforms = @()
   )
-  if (@(Find-Files $Done).Count -gt 0) {
+  if (@(Find-Files $Done | Where-Object { (Get-RelPath $_) -match $DoneIn }).Count -gt 0) {
     Write-Host "already patched ($Name)"
     return $true
   }
@@ -245,29 +247,66 @@ Read-App
   $file = Remove-Comments (Get-Text $path)
   $body = $create.Body
 
-  # Which of its displays is the headless one: the number MacHeadlessDisplay
-  # passes, written out, as a constant, or as the parameter's default value.
+  # Which of its displays is the headless one: every call passes a number,
+  # written out, as a constant, as the parameter's default value, or as a local
+  # variable or a condition that picks between such numbers.
   $serial = [regex]::Match($body, '\.serialNum\s*=\s*(?<name>\w+)\s*;').Groups['name'].Value
   if ($serial -eq '' -or $create.Params -notmatch "\b$serial\b") { throw "the display's serial number is not a parameter of $($create.Name)()" }
-  function Get-Number([string]$Value) {
-    if ($Value -match '^(\d+)[uU]?$') { return $Matches[1] }
-    $constant = [regex]::Match($file, "\b$([regex]::Escape($Value))\s*=\s*(?<n>\d+)[uU]?\s*;")
-    if ($Value -eq '' -or !$constant.Success) { throw "cannot tell the number of the display '$Value'" }
-    return $constant.Groups['n'].Value
+  function Get-Numbers([string]$Value, [string]$Body, [int]$Depth = 0) {
+    # Of a condition, only what it picks from counts.
+    $picks = $Value.IndexOf('?')
+    if ($picks -ge 0) { $Value = $Value.Substring($picks + 1) }
+    foreach ($pick in [regex]::Split($Value, '(?<!:):(?!:)')) {
+      $name = ($pick.Substring($pick.IndexOf('?') + 1) -replace '[()]', '').Trim()
+      if ($name -match '^(\d+)[uU]?$') { $Matches[1]; continue }
+      $constant = [regex]::Match($file, "\b$([regex]::Escape($name))\s*=\s*(?<n>\d+)[uU]?\s*;")
+      if ($name -match '^\w+$' -and $constant.Success) { $constant.Groups['n'].Value; continue }
+      # A local variable: whatever the function gives it.
+      $given = @()
+      if ($name -match '^\w+$' -and $Depth -lt 3) {
+        $given = @([regex]::Matches($Body, "(?<![\w.>])$name\s*=(?!=)\s*(?<value>[^;{}]+);"))
+      }
+      if ($given.Count -eq 0) { throw "cannot tell the number of the display '$name'" }
+      foreach ($one in $given) { Get-Numbers $one.Groups['value'].Value $Body ($Depth + 1) }
+    }
   }
   $default = [regex]::Match($create.Params, "\b$serial\s*=\s*(?<value>\w+)").Groups['value'].Value
-  $headless = @()
-  $others = @()
+  $callsCreate = "(?<![\w.>:])$($create.Name)\s*\((?<arg>(?:[^(),;{}]|(?<open>\()|(?<-open>\))|(?(open),|(?!)))*)(?(open)(?!))[,)]"
+  $own = @()     # the displays of MacHeadlessDisplay: number, argument, function
+  $others = @()  # the numbers of all other displays
+  $seen = @{}
+  $count = 0
   foreach ($function in [regex]::Matches((Get-Text $path), $definition)) {
-    foreach ($caller in @(Find-Functions $function.Groups['name'].Value | Where-Object { $_.Path -eq $path })) {
-      foreach ($call in [regex]::Matches((Remove-Comments $caller.Body), "\b$($create.Name)\s*\(\s*(?<arg>\w*)\s*[,)]")) {
-        $arg = $call.Groups['arg'].Value
+    $isOwn = $function.Value -match '\bMacHeadlessDisplay::'
+    $start = $function.Index + $function.Length
+    foreach ($caller in @(Find-Functions $function.Groups['name'].Value | Where-Object { $_.Path -eq $path -and $_.Start -eq $start })) {
+      if ($seen.ContainsKey($start)) { continue }
+      $seen[$start] = $true
+      $code = Remove-Comments $caller.Body
+      foreach ($call in [regex]::Matches($code, $callsCreate)) {
+        $count++
+        $arg = $call.Groups['arg'].Value.Trim()
         if ($arg -eq '') { $arg = $default }
-        if ($function.Value -match '\bMacHeadlessDisplay::') { $headless += (Get-Number $arg) } else { $others += (Get-Number $arg) }
+        foreach ($number in @(Get-Numbers $arg $code)) {
+          if ($isOwn) { $own += @{ Number = $number; Arg = $arg; In = $caller.Name } } else { $others += $number }
+        }
       }
     }
   }
-  $headless = @($headless | Select-Object -Unique)
+  # Every other mention of the function has to be its definition or a declaration.
+  $declared = "(?m)^(?![ \t#/}])[^\r\n;{}()=]*?\b$($create.Name)\s*\((?:[^;{}]|\{\s*\})*?\)\s*[;{]"
+  $mentions = [regex]::Matches($file, "\b$($create.Name)\b").Count - [regex]::Matches($file, $declared).Count
+  if ($count -ne $mentions) { throw "$($create.Name)() is used in $mentions places, $count of them understood" }
+  # Since late December 2026 the class also makes the extra displays someone can
+  # add during a session. The headless one is the one Update() keeps alive, or
+  # the one that is called that.
+  $headless = @($own | ForEach-Object { $_.Number } | Select-Object -Unique)
+  if ($headless.Count -gt 1) {
+    $main = @($own | Where-Object { $_.In -ceq 'Update' })
+    if ($main.Count -eq 0) { $main = @($own | Where-Object { $_.Arg -match 'headless' }) }
+    $headless = @($main | ForEach-Object { $_.Number } | Select-Object -Unique)
+    $others += @($own | Where-Object { $main -notcontains $_ } | ForEach-Object { $_.Number })
+  }
   if ($headless.Count -ne 1) { throw "expected one headless display, found $($headless.Count)" }
   if ($others -contains $headless[0]) { throw "the headless display shares its number with another one" }
 
@@ -316,22 +355,37 @@ Read-App
 # A release has the feature when it turns HiDPI on for some of its displays.
 $follows = @(Find-Files '\.hiDPI\s*=(?!=)(?!\s*(?:\w+\s*==\s*\d+\s*\?\s*YES\s*:\s*)?NO\s*;)' '.mm').Count -gt 0
 if ($follows) {
-  [void](Invoke-Set -Name "follow5k" -Platforms macos -Done '<=\s*(?:5120\s*\*\s*2880|7680\s*\*\s*4320)\b' -Edits {
-    # The one Mac function that compares a size with 4K.
-    $area = '(?<a><=\s*)3840(?<b>\s*\*\s*)2160\b'
+  $big = '(?:5120\s*\*\s*2880|7680\s*\*\s*4320)\b'
+  [void](Invoke-Set -Name "follow5k" -Platforms macos -Done "(?:<=|\bk[A-Z]\w*\s*=)\s*$big" -DoneIn 'mac' -Edits {
+    # The one Mac limit of 4K: written out in the function that checks a size,
+    # or a constant, which may also be used elsewhere.
+    $mac = @($texts.Keys | Sort-Object | Where-Object { (Get-RelPath $_) -match 'mac' })
+    $fourK = '3840(?<b>\s*\*\s*)2160\b'
+    $constant = "(?<a>\b(?<name>k[A-Z]\w*)\s*=\s*)$fourK(?=\s*;)"
+    $named = @($mac | Where-Object { (Get-Text $_) -match $constant })
+    if ($named.Count -gt 1) { throw "expected one constant of 3840 * 2160 pixels, found several" }
+    if ($named.Count -eq 1) {
+      $name = [regex]::Match((Get-Text $named[0]), $constant).Groups['name'].Value
+      $stage[$named[0]] = Edit-Once (Get-Text $named[0]) $constant '${a}5120${b}2880' 'constant of 3840 * 2160 pixels'
+      $area = "<=\s*$name\b"
+    } else {
+      $name = ''
+      $area = "(?<a><=\s*)$fourK"
+    }
     $checks = @()
-    foreach ($path in @(Find-Files $area | Where-Object { (Get-RelPath $_) -match 'mac' })) {
+    foreach ($path in @($mac | Where-Object { (Get-Text $_) -match $area })) {
       $names = @([regex]::Matches((Get-Text $path), $definition) | ForEach-Object { $_.Groups['name'].Value } | Select-Object -Unique)
-      foreach ($name in $names) {
-        $checks += @(Find-Functions $name | Where-Object { $_.Path -eq $path -and $_.Body -match $area })
+      foreach ($function in $names) {
+        $checks += @(Find-Functions $function | Where-Object { $_.Path -eq $path -and $_.Body -match $area })
       }
     }
     if ($checks.Count -ne 1) { throw "expected one function that limits a followed size to 4K, found $($checks.Count)" }
-    $body = Edit-Once $checks[0].Body $area '${a}5120${b}2880' 'limit of 3840 * 2160 pixels'
+    $body = $checks[0].Body
+    if ($name -eq '') { $body = Edit-Once $body $area '${a}5120${b}2880' 'limit of 3840 * 2160 pixels' }
     $body = [regex]::Replace($body, '(?<a><=\s*)4096\b', '${a}5120')
     # Any other limit, a number or a constant, could keep the old ceiling.
     foreach ($other in [regex]::Matches((Remove-Comments $body), '\b(?:\d{4,}|k[A-Z]\w*)\b')) {
-      if (@('5120', '2880') -notcontains $other.Value) { throw "$($checks[0].Name)() has another limit, $($other.Value)" }
+      if (@('5120', '2880', $name) -cnotcontains $other.Value) { throw "$($checks[0].Name)() has another limit, $($other.Value)" }
     }
     Set-Body $checks[0] $body
   })
