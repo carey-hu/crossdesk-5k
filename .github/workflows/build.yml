@@ -787,6 +787,14 @@ jobs:
               "**5K 版 ${app}** 对应上游 ${UPSTREAM_TAG}。版本号的第四位沿用之前的 5K 重建版，这样装了重建版的机器也能收到这次更新。" \
               "**5K build ${app}** is upstream ${UPSTREAM_TAG}. The fourth number is kept from an earlier 5K rebuild, so that machines with that rebuild are offered it." >> notes.md
           fi
+          # Whoever installs this reads it before the machine changes its mode.
+          # The release quotes the changes it was built with.
+          release_body=$(gh release view "${app}-5k" -R "$GITHUB_REPOSITORY" --json body --jq .body || true)
+          if [[ "$release_body" == *ip_only_default_5k* ]]; then
+            printf '%s\n\n' \
+              "**5K 版默认只用 IP 直连**：从 1.7.13.1 起，更新后第一次启动会自动切换到「仅 IP 直连」，不再登录 ID 服务器。请先确认这台机器能用 IP 连上，只能靠 ID 连的机器更新后会远程连不上。要用回 ID：设置 → 网络连接 → 连接模式，改过以后不会再自动切换。" \
+              "**5K builds use IP direct only by default**: since 1.7.13.1 a machine switches to it once, the first time it starts after the update, and no longer signs in to the ID server. Make sure it can be reached by IP first. ID can be turned on again in Settings, under the network connection mode." >> notes.md
+          fi
           gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body // ""' >> notes.md || true
           echo "ready=true" >> "$GITHUB_OUTPUT"
 

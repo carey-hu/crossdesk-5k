@@ -44,6 +44,7 @@ const PATCHES = [
   { id: "follow5k", name: "跟随窗口到 5K", what: "Mac 分辨率跟随控制窗口时，上限从 4K 提到 5K" },
   { id: "ipswitch", name: "IP 直连时换服务器", what: "通过 IP 连进去也能换服务器、确认旧 ID" },
   { id: "ipmenu", name: "IP 直连时的服务器菜单", what: "设置页里的服务器菜单可以点" },
+  { id: "iponly", name: "默认只用 IP 直连", what: "装好或更新后默认不登录 ID 服务器，设置里可以改回" },
   { id: "channel", name: "自己的更新通道", what: "从本仓库的更新站点检查和下载更新", required: true },
 ];
 const patchName = (id) => PATCHES.find((patch) => patch.id === id)?.name ?? id;

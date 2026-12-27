@@ -22,6 +22,11 @@
 #            redesigned settings page does not cost the confirmation of the
 #            previous ID as well. Applied only together with ipswitch.
 #
+#   iponly   Upstream's mode "IP direct only" becomes the default: no login on
+#            the signalling server, no ID sessions. A machine that is already
+#            set up is switched once, when it first starts such a build; ID can
+#            be chosen again in the settings. Optional, for both installers.
+#
 #   channel  Only with -UpdateHost. The app looks for updates on, and downloads
 #            installers from, this repository's own host instead of upstream's.
 #            Upstream's two update hosts are replaced wherever the app names
@@ -548,6 +553,86 @@ if ($ipSwitch) {
     $stage[$pages[0]] = $text.Remove($open, $close - $open).Insert($open, $element)
   })
 }
+
+# --- iponly ------------------------------------------------------------------
+# Upstream has a mode "IP direct only": no login on the signalling server and
+# no ID sessions, while the IP listener runs as always. Its default is ID and
+# IP together. Here the mode is the default.
+#
+# A machine that is already set up has upstream's default in its file, so a new
+# default alone would change nothing there. The mode is therefore applied once
+# to every configuration that lacks the mark below. The mark is written with
+# it, so whoever goes back to ID in the settings keeps that choice. The mode
+# itself stays in upstream's own setting: a later build without this set leaves
+# the machine as it is.
+#
+# On Windows the background service has a configuration of its own, a string
+# inside the machine's shared identity. It gets the same treatment where it is
+# read, and carries the mark from the first time it is written again.
+[void](Invoke-Set -Name "iponly" -Done '"ip_only_default_5k"' -Edits {
+  $mark = '"ip_only_default_5k"'
+  $setting = '"ip_direct_only"'
+
+  # Without ID, a machine is reachable only if the IP listener runs, also where
+  # someone had switched IP direct off.
+  $enabled = Remove-Comments (Find-Function 'IsIpDirectEnabled').Body
+  if ($enabled -cnotmatch '\bip_direct_only_(?:\.load\(\))?\s*\|\||\|\|\s*ip_direct_only_') {
+    throw 'IsIpDirectEnabled() no longer visibly keeps the IP listener in the IP-only mode'
+  }
+
+  # A new installation starts from the member's initial value.
+  $initial = '(?<a>\bip_direct_only_\s*(?:=\s*|\{\s*))false(?<b>\s*\}?\s*;)'
+  $headers = @(Find-Files $initial '.h')
+  if ($headers.Count -ne 1) { throw "expected one initial value of ip_direct_only_, found $($headers.Count)" }
+  $stage[$headers[0]] = Edit-Once (Get-Text $headers[0]) $initial '${a}true${b}' 'initial value of ip_direct_only_'
+
+  # Reading the file: the first thing that looks at the setting.
+  $read = '(?<=\n)(?<ind>[ \t]*)(?<all>ip_direct_only_(?:\s*=\s*|\.store\(\s*)(?<ini>\w+(?:->|\.))GetBoolValue\(\s*(?<sec>\w+)\s*,\s*"ip_direct_only"\s*,\s*false\s*\)\s*\)?\s*;)'
+  $files = @(Find-Files $read)
+  if ($files.Count -ne 1) { throw "expected one file that reads $setting, found $($files.Count)" }
+  $path = $files[0]
+  $text = Get-Text $path
+  $nl = Get-Newline $text
+  $at = [regex]::Match($text, $read).Index
+  # Upstream's flag for "write the file again", if the function still has it.
+  $load = @(Find-Functions 'Load' | Where-Object { $_.Path -eq $path -and $_.Start -le $at -and $_.End -gt $at })
+  if ($load.Count -ne 1) { throw "$setting is no longer read in Load()" }
+  $save = ''
+  if ($text.Substring($load[0].Start, $at - $load[0].Start) -cmatch '\bbool\s+persist_config_migration\b') {
+    $save = '${ind}  persist_config_migration = true;' + $nl
+  }
+  $text = Edit-Once $text $read (
+    '${ind}// 5K build: IP direct only is the default. Applied once to a configuration' + $nl +
+    '${ind}// from before that; what is chosen in the settings afterwards stays.' + $nl +
+    '${ind}if (!${ini}GetBoolValue(${sec}, ' + $mark + ', false)) {' + $nl +
+    '${ind}  ${ini}SetBoolValue(${sec}, ' + $setting + ', true);' + $nl +
+    '${ind}  ${ini}SetBoolValue(${sec}, ' + $mark + ', true);' + $nl + $save +
+    '${ind}}' + $nl + '${ind}${all}') "place that reads $setting"
+
+  # Writing it: the file and the service's copy both carry the mark.
+  $write = '(?<=\n)(?<ind>[ \t]*)(?<ini>\w+(?:->|\.))SetBoolValue\(\s*(?<sec>\w+)\s*,\s*"ip_direct_only"\s*,(?!\s*true\s*\))[^;]*;'
+  $writes = @([regex]::Matches($text, $write))
+  if ($writes.Count -ne 2) { throw "expected two places that write $setting, found $($writes.Count)" }
+  if ($writes[0].Groups['ini'].Value -ceq $writes[1].Groups['ini'].Value) { throw "$setting is written in a new way" }
+  $text = [regex]::Replace($text, $write, ('$0' + $nl + '${ind}${ini}SetBoolValue(${sec}, ' + $mark + ', true);'))
+
+  # Reading the service's copy.
+  $import = '(?<=\?\s*)(?<ini>\w+(?:->|\.))GetBoolValue\(\s*(?<sec>\w+)\s*,\s*"ip_direct_only"\s*,\s*false\s*\)(?=\s*:)'
+  $stage[$path] = Edit-Once $text $import (
+    '($0 || !${ini}GetBoolValue(${sec}, ' + $mark + ', false))') "place that reads the service's $setting"
+
+  # The service answers before anybody signs in only if it has the IP address
+  # book and password that upstream copies for it when the mode is chosen in
+  # the settings. Nobody chooses it here, so the app does that when it starts.
+  $prepare = Find-Function 'PrepareUnattendedLan'
+  if ($prepare.Params.Trim() -ne '') { throw 'PrepareUnattendedLan() takes arguments now' }
+  $attach = Find-Function 'AttachExistingGuiIdentity'
+  Set-Body $attach (Edit-Once $attach.Body '(?<=\n)(?<ind>[ \t]*)managed_host_frontend_\s*=\s*true;' (
+    '$0' + $nl + '${ind}// 5K build: IP direct only is the default, so give the service what it needs' + $nl +
+    '${ind}// to accept IP connections before anybody signs in.' + $nl +
+    '${ind}if (config_center_->IsIpDirectOnly() && !PrepareUnattendedLan())' + $nl +
+    '${ind}  LOG_WARN("Cannot prepare IP access before sign-in");') 'attachment to the service')
+})
 
 # --- channel -----------------------------------------------------------------
 # The app fetches https://<host>/version.json and downloads the installer from
